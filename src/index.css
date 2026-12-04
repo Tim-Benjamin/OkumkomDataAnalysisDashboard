@@ -1,0 +1,41 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Lenis smooth scrolling (copied from lenis/dist/lenis.css, which the package does not export) */
+html.lenis, html.lenis body { height: auto; }
+.lenis.lenis-smooth { scroll-behavior: auto !important; }
+.lenis.lenis-smooth [data-lenis-prevent] { overscroll-behavior: contain; }
+.lenis.lenis-stopped { overflow: clip; }
+.lenis.lenis-smooth iframe { pointer-events: none; }
+
+@layer base {
+  html { background: #F0EDE4; }
+  body { @apply bg-brand-cream text-brand-ink font-sans antialiased; }
+  ::selection { background: #FFA901; color: #111111; }
+}
+
+@layer components {
+  .card { @apply bg-brand-paper rounded-card shadow-card border border-brand-line/70; }
+  .btn { @apply inline-flex items-center justify-center gap-2 rounded-pill px-4 py-2 text-sm font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed; }
+  .btn-primary { @apply btn bg-brand-ink text-white hover:bg-black; }
+  .btn-orange { @apply btn bg-brand-orange text-brand-ink hover:bg-brand-orange-dark; }
+  .btn-green { @apply btn bg-brand-green text-white hover:bg-brand-green-dark; }
+  .btn-ghost { @apply btn bg-transparent text-brand-ink hover:bg-brand-ink/5 border border-brand-line; }
+  .input { @apply w-full rounded-xl border border-brand-line bg-white px-3 py-2 text-sm outline-none focus:border-brand-green focus:ring-2 focus:ring-brand-green/20; }
+  .badge { @apply inline-flex items-center gap-1 rounded-pill px-2.5 py-0.5 text-xs font-semibold; }
+}
+
+/* Print / Save as PDF from the Reports page */
+@media print {
+  @page { size: A4; margin: 14mm; }
+  html, body { background: #fff !important; }
+  aside, .no-print, .md\:hidden, button[aria-label='Expand menu'], button[aria-label='Collapse menu'] { display: none !important; }
+  main { padding-left: 0 !important; }
+  main > div { max-width: none !important; padding: 0 !important; }
+  .card { box-shadow: none !important; border-color: #ddd !important; background: #fff !important; }
+  .report-section { break-inside: avoid; opacity: 1 !important; transform: none !important; }
+  .bg-brand-cream, .min-h-screen { background: #fff !important; min-height: 0 !important; }
+  .lg\:grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+  * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+}
