@@ -259,6 +259,32 @@ Run `supabase/migrations/006_data_quality.sql` in the SQL Editor.
 2. Fill in **Last received** for each data source.
 3. Enter your November KPIs.
 
+## Step 14. Analyst tools (build step 6)
+
+Run `supabase/migrations/007_analyst_tools.sql` in the SQL Editor. (Already run on OkumkomDataApp on 5 December 2026; running it again is safe.)
+
+**Check:** the sidebar shows **Batches** (BSF), **Donors** (FFAA), **Monthly report**, **Edit history** and, under Admin, **Names and duplicates**.
+
+| Page | What it does | Who sees it |
+|---|---|---|
+| **Admin → Names and duplicates** | Suggests names that look like the same supplier, product or batch ("Manpalo farms" / "Manpalo Farm"). Merging moves every record to the kept name and saves the other spelling, so later imports match it. You can also add a spelling *before* importing | Admins |
+| **Edit history** | Every record added, changed or deleted after this step: who, when, old → new value. Deleted records can be restored. Nobody can edit the history | Admins and roles with **Manage data sources and the KPI tracker** |
+| **BSF → Batches** | Every batch from incubation to harvest: feed, larvae, frass, feed conversion, yield, days to harvest, compared with the average. Flags batches overdue for harvest (usual age + 7 days), harvested with no feeding recorded, or with only an ID. Charts temperature against hatch rate and larvae yield | Anyone who can view BSF |
+| **FFAA → Donors** | What each donor and supplier gave, its value and meals, and how often their food arrives expired or with under 30 days left. Each one opens a printable statement for thank-you letters and funding reports | Anyone who can view FFAA |
+| **Monthly report** | Both workspaces for one month: figures vs last month and targets, batches, donors, open discrepancies, the KPI tracker and files imported, with your summary and next-steps comments. Print → Save as PDF | Anyone who can view a workspace; comments need the data-quality permission |
+
+Also new:
+
+- **Targets** on each Overview (Monthly view): **Set targets** for every month, or one month only. The mark on each bar is where an even pace would put you today.
+- **Workbook check** on every import: the BSF "Monthly Summary" tab and each FFAA tab's TOTAL row are compared with what the rows add up to. Differences are shown before you import and logged in the discrepancy register when you do (once; a re-import doesn't log them again).
+- **Give out first** in the *Food going out* form: once a product is picked, the stock still on hand is listed by expiry date, and expired stock is flagged.
+- **Batch codes** are matched without dashes, so `LC20260911-519` and `LC-20260911-519` are the same batch. A batch that an earlier import created with only its ID is filled in when its Incubation row arrives.
+
+### Before importing BSF October
+
+1. **Names and duplicates → BSF suppliers:** keep "Manpalo Farm" and "Aygapomah chop Bar" (or your chosen spelling), or add "Manpalo farms" and "Agyapomah" as other spellings.
+2. Fix the four harvest rows with no batch ID, the harvest dated 12/12/2026 and the egg row with no cage ID, or pick the batches on the import screen.
+
 ### Updating your project to a new version
 
 When you get a new zip:
@@ -292,8 +318,8 @@ Or, if you use Git: copy the new files over the old folder, then `git diff` show
 | Import says "No records found" | Wrong import type or month, or the tabs weren't ticked. The message lists which tabs were read and why others were skipped. |
 | Import says "Could not open the file" | The file isn't a real .xlsx (e.g. a renamed .csv or .xls). Download it again as Microsoft Excel (.xlsx). |
 | "relation import_runs does not exist" | Step 10 wasn't run. Run `003_imports.sql`. |
-| Import shows dates like **11 Feb** for a November file | The spreadsheet saved "2/11/26" as month/day. Since 2 December 2026 the importer swaps these back automatically and adds a note ("day and month swapped"). If you imported with an older version, run `supabase/undo_import.sql` (put your file name in it), then import the file again. |
-| You need to take back a whole import | Run `supabase/undo_import.sql` in the SQL Editor with the file name from **Import → History**. It removes only records imported from that file; typed-in records stay. |
+| Import shows dates like **11 Feb** for a November file | The spreadsheet saved "2/11/26" as month/day. Since 2 December 2026 the importer swaps these back automatically and adds a note ("day and month swapped"). If you imported with an older version, take that import back (next row), then import the file again. |
+| You need to take back a whole import | Run `supabase/undo_import.sql` once in the SQL Editor, then `select * from public.undo_import('FILE NAME.xlsx');` to preview and `select * from public.undo_import('FILE NAME.xlsx', p_dry_run => false);` to remove. Use the file name from **Import → Recent imports**. Add `p_from` / `p_to` dates to remove only part of a file. Typed-in records are never touched. |
 
 ---
 
@@ -305,3 +331,4 @@ Or, if you use Git: copy the new files over the old folder, then `git diff` show
 | 3 | ✅ Import: upload a month's spreadsheet, check every row, then save (Step 10 above) |
 | 4 | ✅ Reports: weekly, monthly and yearly charts from real records, with PDF export (Step 11 above) |
 | 5 | ✅ Data-quality page: completeness, discrepancy register and your KPI tracker (Step 13 above) |
+| 6 | ✅ Analyst tools: merge duplicates, edit history, batch pages, donor statements, give-out-first, targets, workbook check, monthly report (Step 14 above) |

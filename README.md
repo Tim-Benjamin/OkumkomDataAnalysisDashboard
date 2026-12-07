@@ -43,8 +43,9 @@ supabase/
   migrations/004_agency_types.sql agency type on partners (run once)
   migrations/005_row_fingerprints.sql  row fingerprints so re-uploading the same workbook never doubles numbers
   migrations/006_data_quality.sql discrepancy register, data sources, KPI tracker (+ the review's findings)
+  migrations/007_analyst_tools.sql  other spellings + merge, edit history, monthly targets, report comments
   bootstrap_admin.sql             makes the first admin (run once)
-  undo_import.sql                 removes everything imported from one file (then re-import)
+  undo_import.sql                 undo_import(): preview, then remove what one file imported (optionally a date range)
 src/
   App.jsx                         routes
   context/AuthContext.jsx         Google sign-in, session and profile
@@ -66,7 +67,17 @@ src/
   pages/Reports.jsx               weekly / monthly / yearly reports, print and CSV
   pages/Quality.jsx               discrepancy register, data sources, KPI tracker, completeness
   lib/quality.js                  the 20 KPIs, targets, working-day due dates
-  components/charts.jsx           chart colours (colour-blind checked), KPI cards, charts
+  components/charts.jsx           chart colours (colour-blind checked), KPI cards, charts, scatter, target bars
+  pages/Batches.jsx, BatchDetail.jsx   BSF batches: status, alerts, temperature analysis, timeline
+  lib/batches.js                  batch figures, overdue rule, averages, correlation (formulas at the top)
+  pages/Donors.jsx, DonorStatement.jsx FFAA donors, expiry scores, printable statements
+  lib/ffaa.js                     donor summaries, expiry classes, give-out-first (stock by expiry)
+  components/records/FefoHint.jsx "Give out first" box in the Food going out form
+  components/Targets.jsx, lib/targets.js  monthly targets on the Overview
+  lib/importers/workbookCheck.js  workbook totals vs their rows; discrepancies logged on import
+  pages/ManagementReport.jsx      one-click monthly management report
+  pages/History.jsx               edit history (from the audit_log table)
+  pages/admin/Names.jsx, lib/similar.js   duplicate suggestions, merge, other spellings
 ```
 
 ## Scripts
@@ -84,3 +95,4 @@ npm run preview  # preview the production build
 - [x] **Step 3:** spreadsheet import with row-by-row checks
 - [x] **Step 4:** weekly, monthly and yearly reports from real records, PDF export
 - [x] **Step 5:** data-quality page, discrepancy register, KPI tracker
+- [x] **Step 6:** merge duplicates and other spellings, edit history, batch pages, donor statements, give-out-first, targets, workbook check on import, monthly management report
