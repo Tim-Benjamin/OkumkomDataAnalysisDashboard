@@ -5,6 +5,7 @@ import { supabase } from '../../lib/supabase'
 import { invalidateTable } from '../../lib/refCache'
 import { todayISO } from '../../lib/dates'
 import FieldInput from './FieldInput'
+import FefoHint from './FefoHint'
 
 function emptyValues(type, keep = {}) {
   const v = {}
@@ -161,6 +162,10 @@ export default function RecordForm({ type, editing, onSaved, onCancelEdit }) {
           </label>
         ))}
       </div>
+
+      {type.table === 'ffaa_stock_issues' && values.product_id && (
+        <FefoHint productId={values.product_id} date={values.issued_on} editingId={editing?.id} reason={values.reason} />
+      )}
 
       {computed.length > 0 && (
         <div className="mt-5 flex flex-wrap gap-2">

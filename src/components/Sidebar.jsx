@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { AnimatePresence, motion } from 'framer-motion'
 import { NavLink, useLocation, useNavigate } from 'react-router-dom'
-import { LayoutDashboard, PenLine, Upload, BarChart3, Users, ShieldCheck, ChevronRight, LogOut, X, ClipboardCheck } from 'lucide-react'
+import { LayoutDashboard, PenLine, Upload, BarChart3, Users, ShieldCheck, ChevronRight, LogOut, X, ClipboardCheck, Layers, Gift, FileText, History, GitMerge } from 'lucide-react'
 import { useAuth } from '../context/AuthContext'
 import { WORKSPACES, WORKSPACE_KEYS } from '../lib/workspaces'
 import { Avatar, LogoMark } from './ui'
@@ -15,11 +15,15 @@ const SECTIONS = [
   { key: 'entry', label: 'Data entry', icon: PenLine, perm: 'edit' },
   { key: 'import', label: 'Import', icon: Upload, perm: 'import' },
   { key: 'reports', label: 'Reports', icon: BarChart3, perm: 'view' },
+  { key: 'batches', label: 'Batches', icon: Layers, perm: 'view', only: 'bsf' },
+  { key: 'donors', label: 'Donors', icon: Gift, perm: 'view', only: 'ffaa' },
 ]
+const sectionsFor = (ws) => SECTIONS.filter((s) => !s.only || s.only === ws)
 
 const ADMIN_LINKS = [
   { to: '/admin/users', label: 'Users', icon: Users },
   { to: '/admin/roles', label: 'Roles', icon: ShieldCheck },
+  { to: '/admin/names', label: 'Names and duplicates', icon: GitMerge },
 ]
 
 const spring = { type: 'spring', stiffness: 420, damping: 34 }
@@ -184,8 +188,8 @@ export default function Sidebar({ expanded, onToggle, mobileOpen, onCloseMobile,
   const allowedWs = WORKSPACE_KEYS.filter((k) => can(`${k}.view`))
 
   const switchTo = (ws) => {
-    const perm = SECTIONS.find((s) => s.key === currentSection)?.perm || 'view'
-    navigate(`/${ws}/${can(`${ws}.${perm}`) ? currentSection : 'overview'}`)
+    const section = sectionsFor(ws).find((s) => s.key === currentSection)
+    navigate(`/${ws}/${section && can(`${ws}.${section.perm}`) ? currentSection : 'overview'}`)
     onCloseMobile?.()
   }
 
@@ -223,12 +227,19 @@ export default function Sidebar({ expanded, onToggle, mobileOpen, onCloseMobile,
       {/* Scrollable links: the sidebar never overflows on short screens */}
       <div className={`mt-4 flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto overflow-x-hidden [scrollbar-width:none] ${show ? 'px-3' : 'px-0'}`} data-lenis-prevent>
         {currentWs &&
-          SECTIONS.filter((s) => can(`${currentWs}.${s.perm}`)).map((s) => (
+          sectionsFor(currentWs).filter((s) => can(`${currentWs}.${s.perm}`)).map((s) => (
             <NavItem key={s.key} to={`/${currentWs}/${s.key}`} icon={s.icon} label={s.label} expanded={show} onNavigate={onCloseMobile} idPrefix={idPrefix} />
           ))}
 
         {(can('bsf.view') || can('ffaa.view')) && (
-          <NavItem to="/quality" icon={ClipboardCheck} label="Data quality" expanded={show} onNavigate={onCloseMobile} idPrefix={idPrefix} />
+          <>
+            <div className={`my-2 h-px bg-white/15 ${show ? 'mx-2' : 'mx-4'}`} />
+            <NavItem to="/report" icon={FileText} label="Monthly report" expanded={show} onNavigate={onCloseMobile} idPrefix={idPrefix} />
+            <NavItem to="/quality" icon={ClipboardCheck} label="Data quality" expanded={show} onNavigate={onCloseMobile} idPrefix={idPrefix} />
+          </>
+        )}
+        {can('quality.edit') && (
+          <NavItem to="/history" icon={History} label="Edit history" expanded={show} onNavigate={onCloseMobile} idPrefix={idPrefix} />
         )}
 
         {can('admin.manage') && (

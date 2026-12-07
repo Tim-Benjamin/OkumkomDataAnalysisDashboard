@@ -77,3 +77,45 @@ const STATUS_STYLES = {
 export function StatusBadge({ status }) {
   return <span className={`badge capitalize ${STATUS_STYLES[status] || ''}`}>{status}</span>
 }
+
+// Centered dialog. Click outside or press Escape to close.
+export function Modal({ title, children, onClose, width = 'max-w-lg' }) {
+  return (
+    <motion.div
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-brand-ink/40 p-4"
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      onClick={onClose}
+      onKeyDown={(e) => e.key === 'Escape' && onClose?.()}
+    >
+      <motion.div
+        role="dialog"
+        aria-modal="true"
+        initial={{ opacity: 0, y: 12, scale: 0.98 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        exit={{ opacity: 0, y: 8 }}
+        className={`card w-full ${width} max-h-[90vh] overflow-y-auto p-6`}
+        onClick={(e) => e.stopPropagation()}
+        data-lenis-prevent
+      >
+        {title && <p className="mb-3 text-lg font-bold">{title}</p>}
+        {children}
+      </motion.div>
+    </motion.div>
+  )
+}
+
+// Green or red message line.
+export function Notice({ message }) {
+  if (!message) return null
+  return (
+    <motion.p
+      initial={{ opacity: 0, y: -4 }}
+      animate={{ opacity: 1, y: 0 }}
+      className={`mb-4 rounded-2xl px-4 py-3 text-sm ${message.tone === 'error' ? 'bg-red-100 text-red-800' : 'bg-brand-green/10 text-brand-green'}`}
+    >
+      {message.text}
+    </motion.p>
+  )
+}

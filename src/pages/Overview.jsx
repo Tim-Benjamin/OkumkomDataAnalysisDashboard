@@ -10,6 +10,9 @@ import { bsfTotals, ffaaTotals, pctChange, series } from '../lib/metrics'
 import { useRecords } from '../lib/useRecords'
 import { PageHeader } from '../components/ui'
 import { BarsOverTime, ChartCard, Kpi, LineOverTime, RankedBars } from '../components/charts'
+import { TargetsCard } from '../components/Targets'
+import { useBatches } from '../lib/useBatches'
+import { AlertTriangle, ChevronRight } from 'lucide-react'
 
 const PERIODS = [
   { key: 'weekly', label: 'Weekly', unit: 'week' },
@@ -138,6 +141,8 @@ export default function Overview() {
                   note={view.cur.fcr == null ? 'Needs feed and harvest records this period' : 'kg of feed per kg of larvae · lower is better'}
                 />
               </div>
+              {period === 'monthly' ? <TargetsCard workspace={workspace} month={view.focus} totals={view.cur} /> : null}
+              {workspace === 'bsf' && <BatchAlert />}
               <div className="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-2">
                 <ChartCard title="Waste received and feed used" subtitle={`kg per ${unit}`}>
                   <BarsOverTime data={view.rows} unit="kg" series={[{ key: 'waste', name: 'Waste received' }, { key: 'feed', name: 'Feed used' }]} />
@@ -172,6 +177,8 @@ export default function Overview() {
                 <Kpi label="Meals equivalent" value={view.cur.meals} change={pctChange(view.cur.meals, view.prev.meals)} prevLabel={prevLabel} note="Food kg × 1000 ÷ 125 g per meal" tag="Estimate" />
                 <Kpi label="People served" value={view.cur.peopleVisits} change={pctChange(view.cur.peopleVisits, view.prev.peopleVisits)} prevLabel={prevLabel} note="Visits: one person can count each week" />
               </div>
+              {period === 'monthly' ? <TargetsCard workspace={workspace} month={view.focus} totals={view.cur} /> : null}
+              {workspace === 'bsf' && <BatchAlert />}
               <div className="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-2">
                 <ChartCard title="Food received" subtitle={`kg per ${unit}, donated and purchased add up to the total`}>
                   <BarsOverTime data={view.rows} unit="kg" stacked series={[{ key: 'donated', name: 'Donated' }, { key: 'purchased', name: 'Purchased' }]} />
@@ -191,5 +198,29 @@ export default function Overview() {
         </motion.div>
       )}
     </div>
+  )
+}
+
+// BSF: batches that need attention (overdue, no feed recorded, details missing).
+function BatchAlert() {
+  const { batches } = useBatches()
+  const flagged = (batches || []).filter((b) => b.flags.length)
+  if (!flagged.length) return null
+  const overdue = flagged.filter((b) => b.status === 'overdue').length
+  return (
+    <Link to="/bsf/batches" className="card mt-4 flex items-center justify-between gap-3 border-[#B4441B]/30 p-4 text-sm hover:bg-brand-cream">
+      <span className="flex items-start gap-2">
+        <AlertTriangle size={17} className="mt-0.5 shrink-0 text-[#B4441B]" />
+        <span>
+          <strong>{flagged.length} batch{flagged.length === 1 ? '' : 'es'} need{flagged.length === 1 ? 's' : ''} attention</strong>
+          <span className="block text-xs text-brand-muted">
+            {overdue ? `${overdue} overdue for harvest · ` : ''}
+            {flagged.slice(0, 3).map((b) => b.batch_code).join(', ')}
+            {flagged.length > 3 ? ' …' : ''}
+          </span>
+        </span>
+      </span>
+      <ChevronRight size={16} className="shrink-0" />
+    </Link>
   )
 }

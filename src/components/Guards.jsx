@@ -22,9 +22,11 @@ export function RequireWorkspace({ need = 'view', children }) {
   return children
 }
 
+// perm: one permission, or a list where any one is enough.
 export function RequirePermission({ perm, children }) {
   const { can } = useAuth()
-  return can(perm) ? children : <NoAccess />
+  const ok = Array.isArray(perm) ? perm.some((p) => can(p)) : can(perm)
+  return ok ? children : <NoAccess />
 }
 
 export function HomeRedirect() {

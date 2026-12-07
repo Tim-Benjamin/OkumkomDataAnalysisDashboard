@@ -6,11 +6,14 @@ import { FileSpreadsheet, UploadCloud, CheckCircle2, AlertTriangle, XCircle, Cop
 import { supabase } from '../lib/supabase'
 import { WORKSPACES } from '../lib/workspaces'
 import { getType } from '../lib/recordTypes'
-import { formatDate, formatMonth, thisMonth } from '../lib/dates'
+import { formatDate, formatMonth, thisMonth, todayISO } from '../lib/dates'
 import { parseBsfMonthly } from '../lib/importers/bsfMonthly'
 import { parseFfaaInventory, listInventorySheets } from '../lib/importers/ffaaInventory'
 import { parseFfaaBeneficiary, listBeneficiarySheets } from '../lib/importers/ffaaBeneficiary'
 import { applyFix, effectiveStatus, prepareImport, runImport } from '../lib/importers/resolve'
+import { checkWorkbook, discrepancyRows } from '../lib/importers/workbookCheck'
+import { addWorkingDays } from '../lib/quality'
+import WorkbookCheck from '../components/WorkbookCheck'
 import { useAuth } from '../context/AuthContext'
 import { RefreshCcw } from 'lucide-react'
 import { PageHeader } from '../components/ui'
@@ -109,6 +112,8 @@ export default function Import() {
   const [progress, setProgress] = useState(0)
   const [result, setResult] = useState(null)
   const [history, setHistory] = useState([])
+  const [wbCheck, setWbCheck] = useState(null)
+  const [logged, setLogged] = useState(null)
   const [dragging, setDragging] = useState(false)
   const inputRef = useRef(null)
 
@@ -136,6 +141,8 @@ export default function Import() {
     setFilter('all')
     setReplace({})
     setProgress(0)
+    setWbCheck(null)
+    setLogged(null)
     setPhase('choose')
   }
 
@@ -171,6 +178,7 @@ export default function Import() {
         return setError(`No records found in ${res.used.length ? res.used.join(', ') : 'the file'}. ${res.skipped.map((s) => `${s.sheet}: ${s.reason}`).join('. ')}`)
       }
       setParsed(res)
+      setWbCheck(checkWorkbook(kind.key, sheets, res.items))
       setPlan(await prepareImport({ workspace, fileName: f.name, items: res.items }))
       setPhase('preview')
     } catch (e) {
@@ -222,10 +230,24 @@ export default function Import() {
       setResult(res)
       setPhase('done')
       loadHistory()
+      logDifferences()
     } catch (e) {
       setError(`Import stopped: ${e.message}. Nothing after this point was saved; rows already saved are kept and will show as "Already imported" if you try again.`)
       setPhase('preview')
     }
+  }
+
+  // Workbook totals that don't match their rows go into the discrepancy register (once).
+  const logDifferences = async () => {
+    const rows = discrepancyRows({ workspace, fileName: file.name, lines: wbCheck?.lines || [], today: todayISO(), followUpDue: addWorkingDays(todayISO(), 2) })
+    if (!rows.length) return
+    if (!can(`${workspace}.edit`) && !can('quality.edit')) return setLogged({ error: 'you need edit or data-quality permission' })
+    const { data: existing } = await supabase.from('dq_discrepancies').select('dataset, description').eq('workspace', workspace).in('dataset', [...new Set(rows.map((r) => r.dataset))])
+    const seen = new Set((existing || []).map((e) => `${e.dataset}|${e.description.split(' Found by')[0]}`))
+    const fresh = rows.filter((r) => !seen.has(`${r.dataset}|${r.description.split(' Found by')[0]}`))
+    if (!fresh.length) return setLogged({ existing: rows.length })
+    const { error } = await supabase.from('dq_discrepancies').insert(fresh)
+    setLogged(error ? { error: error.message } : { added: fresh.length })
   }
 
   const grouped = useMemo(() => {
@@ -241,7 +263,7 @@ export default function Import() {
   // Options for fixing a missing reference (e.g. batch on a harvest row)
   const fixOptions = (field) => {
     if (!plan) return []
-    const existing = [...(plan.lists[field]?.values() || [])].map((x) => ({ value: x.id, label: x.name }))
+    const existing = [...new Map([...(plan.lists[field]?.values() || [])].map((x) => [x.id, { value: x.id, label: x.name }])).values()] // aliases point at the same entry
     const fromFile = plan.pending.filter((p) => p.field === field).map((p) => ({ value: `new:${p.key}`, label: `${p.name} (from this file)` }))
     return [...fromFile, ...existing.sort((a, b) => b.label.localeCompare(a.label))]
   }
@@ -387,6 +409,8 @@ export default function Import() {
             ))}
           </div>
 
+          <WorkbookCheck check={wbCheck} />
+
           {plan.overlaps?.length > 0 && (
             <div className="card mb-4 p-5">
               <p className="flex items-center gap-2 font-bold"><RefreshCcw size={16} className="text-brand-green" /> Months that were imported before</p>
@@ -486,6 +510,7 @@ export default function Import() {
                             ))}
                             {st(r) === 'duplicate' && <p className="text-brand-muted">Already imported: same tab and same values. Skipped so it isn't counted twice.</p>}
                             {r.status === 'exists' && <p className="text-brand-muted">A batch with this ID is already saved.</p>}
+                            {r.fillBatchId && st(r) !== 'duplicate' && <p className="text-brand-green">Will fill in the saved batch, not add a new one.</p>}
                             {r.fixed && <p className="text-brand-green">Fixed here.</p>}
                           </td>
                         </tr>
@@ -548,9 +573,14 @@ export default function Import() {
           </p>
           <div className="mt-5 flex flex-wrap justify-center gap-2">
             {Object.entries(result.summary).map(([k, n]) => (
-              <span key={k} className="badge bg-brand-cream text-brand-ink">{getType(workspace, k).label}: {n}</span>
+              <span key={k} className="badge bg-brand-cream text-brand-ink">{k === 'batches_filled' ? 'Batches filled in' : getType(workspace, k)?.label || k}: {n}</span>
             ))}
           </div>
+          {wbCheck?.lines.some((l) => !l.ok) && (
+            <div className="mt-5">
+              <WorkbookCheck check={wbCheck} logged={logged} compact />
+            </div>
+          )}
           {result.failed.length > 0 && (
             <div className="mt-5 rounded-xl bg-red-50 p-4 text-left text-sm text-red-800">
               <p className="font-semibold">{result.failed.length} row(s) could not be saved:</p>

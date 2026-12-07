@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { animate, motion } from 'framer-motion'
-import { Bar, BarChart, CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
+import { Bar, BarChart, CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Scatter, ScatterChart, Tooltip, XAxis, YAxis, ZAxis } from 'recharts'
 import { ArrowDownRight, ArrowUpRight, Minus } from 'lucide-react'
 
 // Chart colours: brand green, a deeper amber (the logo orange is too light for marks on cream),
@@ -128,7 +128,7 @@ export function LineOverTime({ data, dataKey, name, unit, decimals = 1, height =
 }
 
 // Ranked horizontal bars (one colour; the length carries the value). Folds the tail into "Other".
-export function RankedBars({ items, unit, max = 8, decimals = 0 }) {
+export function RankedBars({ items, unit, max = 8, decimals = 0, showShare = true }) {
   const top = items.slice(0, max)
   const rest = items.slice(max)
   const rows = rest.length ? [...top, { name: `Other (${rest.length})`, value: rest.reduce((a, b) => a + b.value, 0) }] : top
@@ -141,7 +141,7 @@ export function RankedBars({ items, unit, max = 8, decimals = 0 }) {
           <div className="mb-1 flex items-baseline justify-between gap-3 text-sm">
             <span className="truncate">{r.name}</span>
             <span className="shrink-0 tabular-nums text-brand-muted">
-              <strong className="text-brand-ink">{fmt(r.value, decimals)}</strong> {unit} · {fmt((r.value / total) * 100, 0)}%
+              <strong className="text-brand-ink">{fmt(r.value, decimals)}</strong> {unit}{showShare ? ` · ${fmt((r.value / total) * 100, 0)}%` : ''}
             </span>
           </div>
           <div className="h-2 rounded-pill bg-brand-line/50">
@@ -155,6 +155,76 @@ export function RankedBars({ items, unit, max = 8, decimals = 0 }) {
           </div>
         </div>
       ))}
+    </div>
+  )
+}
+
+// One dot per item (e.g. per batch): x against y. Hover shows the item's name.
+export function ScatterPlot({ points, xLabel, yLabel, xUnit = '', yUnit = '', height = 240, decimals = 1 }) {
+  const Tip = ({ active, payload }) => {
+    if (!active || !payload?.length) return null
+    const p = payload[0].payload
+    return (
+      <div className="rounded-xl border border-brand-line bg-brand-paper px-3 py-2 text-xs shadow-card">
+        <p className="mb-1 font-bold text-brand-ink">{p.name}</p>
+        <p>{xLabel}: <strong>{fmt(p.x, decimals)}</strong> {xUnit}</p>
+        <p>{yLabel}: <strong>{fmt(p.y, decimals)}</strong> {yUnit}</p>
+      </div>
+    )
+  }
+  return (
+    <div style={{ height }}>
+      <ResponsiveContainer width="100%" height="100%">
+        <ScatterChart margin={{ top: 8, right: 12, left: -4, bottom: 12 }}>
+          <CartesianGrid stroke={GRID} />
+          <XAxis type="number" dataKey="x" name={xLabel} domain={['auto', 'auto']} tickLine={false} axisLine={false} tick={{ fill: AXIS, fontSize: 11 }} label={{ value: `${xLabel}${xUnit ? ` (${xUnit})` : ''}`, position: 'insideBottom', offset: -6, fill: AXIS, fontSize: 11 }} />
+          <YAxis type="number" dataKey="y" name={yLabel} domain={['auto', 'auto']} tickLine={false} axisLine={false} tick={{ fill: AXIS, fontSize: 11 }} width={48} tickFormatter={(v) => fmt(v)} />
+          <ZAxis range={[70, 70]} />
+          <Tooltip content={<Tip />} cursor={{ strokeDasharray: '3 3' }} />
+          <Scatter data={points} fill={SERIES[0]} stroke="#FAF8F3" strokeWidth={1.5} animationDuration={800} />
+        </ScatterChart>
+      </ResponsiveContainer>
+    </div>
+  )
+}
+
+// A progress bar towards a target. dir 'up' = reach at least; 'down' = stay at or below.
+export function TargetBar({ label, actual, target, unit = '', decimals = 0, dir = 'up', expected }) {
+  const has = target != null && target > 0
+  const pct = has && actual != null ? (actual / target) * 100 : null
+  const met = has && actual != null && (dir === 'up' ? actual >= target : actual <= target)
+  const behind = has && expected != null && actual != null && dir === 'up' && !met && actual < expected
+  const tone = !has || actual == null ? 'bg-brand-line' : met ? 'bg-brand-green' : behind || dir === 'down' ? 'bg-[#B4441B]' : 'bg-[#C97A00]'
+  return (
+    <div>
+      <div className="mb-1 flex items-baseline justify-between gap-3 text-sm">
+        <span>{label}</span>
+        <span className="shrink-0 tabular-nums text-brand-muted">
+          <strong className="text-brand-ink">{fmt(actual, decimals)}</strong>
+          {has ? ` / ${fmt(target, decimals)}` : ''} {unit}
+        </span>
+      </div>
+      <div className="relative h-2.5 rounded-pill bg-brand-line/50">
+        {has && actual != null && (
+          <motion.div className={`h-full rounded-pill ${tone}`} initial={{ width: 0 }} animate={{ width: `${Math.min(100, dir === 'up' ? pct : (target / Math.max(actual, 1e-9)) * 100)}%` }} transition={{ duration: 0.8, ease: [0.22, 1, 0.36, 1] }} />
+        )}
+        {has && expected != null && dir === 'up' && expected < target && (
+          <span className="absolute top-[-3px] h-4 w-0.5 rounded bg-brand-ink/50" style={{ left: `${(expected / target) * 100}%` }} title="Where you'd be today on an even pace" />
+        )}
+      </div>
+      <p className="mt-1 text-[11px] text-brand-muted">
+        {!has
+          ? 'No target set'
+          : actual == null
+            ? 'Nothing recorded yet'
+            : dir === 'down'
+              ? met
+                ? `At or below the target of ${fmt(target, decimals)}`
+                : `Above the target of ${fmt(target, decimals)}: lower is better`
+              : met
+                ? `Target reached (${fmt(pct, 0)}%)`
+                : `${fmt(pct, 0)}% of target${behind ? ' · behind an even pace' : expected != null ? ' · on pace' : ''}`}
+      </p>
     </div>
   )
 }

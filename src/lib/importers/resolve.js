@@ -11,24 +11,34 @@ import { invalidateTable } from '../refCache'
 
 export const nameKey = (s) => String(s ?? '').toLowerCase().replace(/\s+/g, ' ').trim()
 
+// Batch codes are compared without dashes, spaces or dots, so LC20260911-519, LC-20260911-519
+// and lc-20260911519 are the same batch.
+export const batchKey = (s) => String(s ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '')
+export const refKey = (field, name) => (field === 'batch_id' ? batchKey(name) : nameKey(name))
+
 // How each reference field is matched, and whether a missing name may be created.
 const REF_RULES = {
   bsf: {
-    batch_id: { table: 'bsf_batches', label: 'batch_code', group: 'Batches', create: 'batch' },
-    supplier_id: { table: 'ref_partners', label: 'name', filter: { workspace: 'bsf', kind: ['supplier'] }, group: 'Waste suppliers', create: { workspace: 'bsf', kind: 'supplier' } },
-    customer_id: { table: 'ref_partners', label: 'name', filter: { workspace: 'bsf', kind: ['customer'] }, group: 'Customers', create: { workspace: 'bsf', kind: 'customer' } },
+    batch_id: { table: 'bsf_batches', label: 'batch_code', group: 'Batches', create: 'batch', extra: 'source_file', alias: 'batch' },
+    supplier_id: { table: 'ref_partners', label: 'name', filter: { workspace: 'bsf', kind: ['supplier'] }, group: 'Waste suppliers', create: { workspace: 'bsf', kind: 'supplier' }, alias: 'partner' },
+    customer_id: { table: 'ref_partners', label: 'name', filter: { workspace: 'bsf', kind: ['customer'] }, group: 'Customers', create: { workspace: 'bsf', kind: 'customer' }, alias: 'partner' },
   },
   ffaa: {
-    partner_id: { table: 'ref_partners', label: 'name', filter: { workspace: 'ffaa', kind: ['donor', 'supplier', 'agency', 'school'] }, group: 'Donors and suppliers', create: 'partner' },
+    partner_id: { table: 'ref_partners', label: 'name', filter: { workspace: 'ffaa', kind: ['donor', 'supplier', 'agency', 'school'] }, group: 'Donors and suppliers', create: 'partner', alias: 'partner' },
     sector_id: { table: 'ffaa_sectors', label: 'name', group: 'Sectors', create: false },
     category_id: { table: 'ffaa_categories', label: 'name', group: 'Categories', create: false },
-    product_id: { table: 'ffaa_products', label: 'name', group: 'Products', create: 'product' },
+    product_id: { table: 'ffaa_products', label: 'name', group: 'Products', create: 'product', alias: 'product' },
     programme_id: { table: 'ffaa_programmes', label: 'name', group: 'Programmes', create: { active: true } },
   },
 }
 
+async function loadAliases() {
+  const { data, error } = await supabase.from('name_aliases').select('list, target_id, alias').limit(10000)
+  return error ? [] : data || [] // before migration 007 the table doesn't exist yet
+}
+
 async function loadAll(rule) {
-  let q = supabase.from(rule.table).select(`id, ${rule.label}`).limit(10000)
+  let q = supabase.from(rule.table).select(`id, ${rule.label}${rule.extra ? `, ${rule.extra}` : ''}`).limit(10000)
   for (const [k, v] of Object.entries(rule.filter || {})) q = Array.isArray(v) ? q.in(k, v) : q.eq(k, v)
   const { data, error } = await q
   if (error) throw error
@@ -45,6 +55,11 @@ function dateFromBatchCode(code) {
 }
 
 export const sourceFile = (fileName, sheet) => `${fileName} › ${String(sheet).trim()}`
+
+// A batch an earlier import created only because another tab mentioned it (harvest, feeding …).
+// It holds just the ID and a guessed start date, so a later Incubation row for it fills it in.
+const PLACEHOLDER_SHEET = 'referenced batch'
+const isPlaceholderBatch = (r) => typeof r.source_file === 'string' && r.source_file.endsWith(` › ${PLACEHOLDER_SHEET}`)
 
 // A short, stable fingerprint of a spreadsheet row: tab name + every value in the row.
 // The file name is NOT part of it, so the same row is recognised when the same workbook
@@ -88,19 +103,28 @@ const monthRangeOf = (m) => {
 // ---------------------------------------------------------------------------
 export async function prepareImport({ workspace, fileName, items }) {
   const rules = REF_RULES[workspace]
-  const lists = {} // field -> Map(nameKey -> {id,name})
+  const lists = {} // field -> Map(key -> {id,name})
+  const aliases = await loadAliases()
   for (const [field, rule] of Object.entries(rules)) {
     const rows = await loadAll(rule)
-    lists[field] = new Map(rows.map((r) => [nameKey(r[rule.label]), { id: r.id, name: r[rule.label] }]))
+    const map = new Map(rows.map((r) => [refKey(field, r[rule.label]), { id: r.id, name: r[rule.label], placeholder: isPlaceholderBatch(r) }]))
+    // Other spellings saved on the Names page (or by merging) point at the saved name.
+    const byId = new Map(rows.map((r) => [r.id, map.get(refKey(field, r[rule.label]))]))
+    for (const a of aliases) {
+      const target = a.list === rule.alias && byId.get(a.target_id)
+      const k = refKey(field, a.alias)
+      if (target && !map.has(k)) map.set(k, target)
+    }
+    lists[field] = map
   }
 
   // Batches defined in this same file (Incubation tab) count as known.
   const fileBatches = new Map()
-  for (const it of items) if (it.typeKey === 'batches' && it.values.batch_code) fileBatches.set(nameKey(it.values.batch_code), it)
+  for (const it of items) if (it.typeKey === 'batches' && it.values.batch_code) fileBatches.set(batchKey(it.values.batch_code), it)
 
   const pending = new Map() // key -> { key, field, group, name, payload, usedBy }
   const addPending = (field, name, payload) => {
-    const key = `${field}|${nameKey(name)}`
+    const key = `${field}|${refKey(field, name)}`
     if (!pending.has(key)) pending.set(key, { key, field, group: rules[field].group, name, payload, usedBy: 0 })
     pending.get(key).usedBy++
     return `new:${key}`
@@ -147,12 +171,13 @@ export async function prepareImport({ workspace, fileName, items }) {
       const rule = rules[field]
       if (!rule) continue
       display[field] = name
-      const hit = lists[field].get(nameKey(name))
+      const hit = lists[field].get(refKey(field, name))
       if (hit) {
         values[field] = hit.id
+        if (nameKey(hit.name) !== nameKey(name)) warnings.push(`"${name}" matched to the saved name "${hit.name}"`)
         continue
       }
-      if (field === 'batch_id' && fileBatches.has(nameKey(name))) {
+      if (field === 'batch_id' && fileBatches.has(batchKey(name))) {
         values[field] = addPending(field, name, null) // inserted as a record from the Incubation tab
         continue
       }
@@ -188,14 +213,19 @@ export async function prepareImport({ workspace, fileName, items }) {
     const sourceRow = it.col ? it.row * 1000 + it.col : it.row // beneficiary rows: one record per cell
     const rowHash = prints[idx]
     const dupe = dupes.has(`${type.table}|${rowHash}`)
-    const exists = it.typeKey === 'batches' && lists.batch_id.has(nameKey(values.batch_code))
+    const savedBatch = it.typeKey === 'batches' ? lists.batch_id.get(batchKey(values.batch_code)) : null
+    // A placeholder batch (made by an earlier import) is filled in with this row's details, not skipped.
+    const fillBatchId = savedBatch?.placeholder && !dupe ? savedBatch.id : null
+    if (fillBatchId) warnings.push(`Batch ${savedBatch.name} was created earlier from another month's file with only its ID; this row fills in its details`)
+    else if (savedBatch && nameKey(savedBatch.name) !== nameKey(values.batch_code)) warnings.push(`Same batch as the saved "${savedBatch.name}" (written differently)`)
+    const exists = !!savedBatch && !fillBatchId
 
     // cleanStatus ignores "already imported", so Replace mode can bring those rows back.
     const cleanStatus = errors.length ? 'error' : warnings.length ? 'warning' : 'ok'
     const status = exists ? 'exists' : dupe ? 'duplicate' : cleanStatus
     const month = (values[type.dateField] || '').slice(0, 7)
 
-    return { id: idx, typeKey: it.typeKey, sheet: it.sheet, row: it.row, sourceFile: src, sourceRow, rowHash, month, values, display, warnings, errors, status, cleanStatus, dupe, fixField: missingRef?.name || null }
+    return { id: idx, typeKey: it.typeKey, sheet: it.sheet, row: it.row, sourceFile: src, sourceRow, rowHash, month, values, display, warnings, errors, status, cleanStatus, dupe, fillBatchId, fixField: missingRef?.name || null }
   })
 
   // For each month that already has imported records: how many rows in this file are new or changed?
@@ -315,17 +345,29 @@ export async function runImport({ workspace, kind, fileName, month, sheets, prep
 
   // 2. Batches first: rows from the Incubation tab, then batches only mentioned elsewhere.
   if (workspace === 'bsf') {
-    const batchRows = toSave.filter((r) => r.typeKey === 'batches').map(build)
+    const allBatchRows = toSave.filter((r) => r.typeKey === 'batches').map(build)
+    const batchRows = allBatchRows.filter((b) => !b.row.fillBatchId)
     const res = await insertRows('bsf_batches', batchRows)
     summary.batches = res.saved
     failedAll.push(...res.failed)
-    for (const b of batchRows) if (b.newId) idFor.set(`batch_id|${nameKey(b.payload.batch_code)}`, b.newId)
+    for (const b of batchRows) if (b.newId) idFor.set(`batch_id|${batchKey(b.payload.batch_code)}`, b.newId)
+
+    // Placeholders made by an earlier import: fill in the details from this file's Incubation tab.
+    let filled = 0
+    for (const b of allBatchRows.filter((x) => x.row.fillBatchId)) {
+      const { batch_code: _code, ...details } = b.payload
+      const { error } = await supabase.from('bsf_batches').update(details).eq('id', b.row.fillBatchId)
+      if (error) failedAll.push({ ...b.row, reason: error.message })
+      else filled++
+      tick()
+    }
+    if (filled) summary.batches_filled = filled
 
     for (const p of pending.filter((x) => x.field === 'batch_id' && neededKeys.has(x.key) && !idFor.has(x.key))) {
       if (!p.payload) continue // defined in the file but its row was skipped
       const { data, error } = await supabase
         .from('bsf_batches')
-        .insert({ ...p.payload, source: 'import', source_file: sourceFile(fileName, 'referenced batch') })
+        .insert({ ...p.payload, source: 'import', source_file: sourceFile(fileName, PLACEHOLDER_SHEET) })
         .select('id')
         .single()
       if (error) throw new Error(`Could not create batch ${p.name}: ${error.message}`)
