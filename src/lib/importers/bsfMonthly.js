@@ -135,6 +135,9 @@ export function parseBsfMonthly(sheets, { month }) {
   const items = []
   const used = []
   const skipped = []
+  // Rows with numbers that are NOT imported (no date or name, or below the TOTAL row).
+  // Not records, but the workbook check shows them so a gap in the totals can be explained.
+  const ignored = []
 
   for (const [name, rows] of Object.entries(sheets)) {
     const spec = SHEETS.find((s) => norm(name).includes(s.match))
@@ -159,21 +162,60 @@ export function parseBsfMonthly(sheets, { month }) {
       }
     }
 
+    // The numbers in a row, for rows that are skipped.
+    const numbersOf = (row) => {
+      const out = {}
+      for (const [f, kind, , unit] of spec.cols) {
+        if ((kind !== 'num' && kind !== 'int') || colIdx[f] === undefined) continue
+        const res = toNumber(row[colIdx[f]])
+        if (res.value === '') continue
+        let v = Number(res.value)
+        if (unit === 'g' && res.unit === 'kg') v *= 1000
+        else if (unit === 'kg' && res.unit === 'g') v /= 1000
+        out[f] = v
+      }
+      return out
+    }
+    const running = {} // sums of the rows read so far, to recognise SUM rows
+    const near = (a, b) => Math.abs(a - b) <= Math.max(0.05, Math.abs(b) * 0.001)
+
     let lastDate = ''
     let lastRow = -10
+    let afterTotal = false
     for (let r = h + 1; r < rows.length; r++) {
       const row = rows[r] || []
       const cells = spec.cols.map(([f]) => (colIdx[f] !== undefined ? row[colIdx[f]] : null))
       if (cells.every(isBlank)) continue
-      if (norm(row[0]).startsWith('total')) break
+      if (norm(row[0]).startsWith('total')) {
+        afterTotal = true
+        continue
+      }
 
       // A row that has only a date and nothing else is an empty template row.
       const nonDate = spec.cols.filter(([f, kind]) => kind !== 'date' && f !== 'remarks' && !isBlank(row[colIdx[f]]))
       if (nonDate.length === 0) continue
 
-      // A row with numbers only (no date, no names, no IDs) is a SUM/total row, not a record.
       const hasIdentity = spec.cols.some(([f, kind]) => (kind === 'date' || kind === 'text' || kind === 'ref') && f !== 'remarks' && !isBlank(row[colIdx[f]]))
-      if (!hasIdentity) continue
+
+      // Rows under the TOTAL row are not imported. Report the ones that look like records (they have a real date).
+      if (afterTotal) {
+        const nums = numbersOf(row)
+        const dateCell = colIdx[spec.dateField] !== undefined ? row[colIdx[spec.dateField]] : null
+        if (Object.keys(nums).length && toDate(dateCell, month).value) {
+          ignored.push({ typeKey: spec.type, sheet: name, row: r + 1, values: nums, reason: 'below the TOTAL row' })
+        }
+        continue
+      }
+
+      // A row with numbers only (no date, no names, no IDs) is a SUM/total row, not a record.
+      // If its numbers are not the sum of the rows above, it may be a record with its date and IDs missing.
+      if (!hasIdentity) {
+        const nums = numbersOf(row)
+        const keys = Object.keys(nums)
+        const isSum = keys.length > 0 && keys.every((f) => near(nums[f], running[f] || 0))
+        if (keys.length && !isSum) ignored.push({ typeKey: spec.type, sheet: name, row: r + 1, values: nums, reason: 'no date, batch or name' })
+        continue
+      }
 
       const item = { typeKey: spec.type, sheet: name, row: r + 1, values: {}, refNames: {}, warnings: [], errors: [], notes: [] }
       for (const [field, kind, , unit] of spec.cols) {
@@ -212,10 +254,11 @@ export function parseBsfMonthly(sheets, { month }) {
       const d = item.values[spec.dateField]
       if (month && d && monthOf(d) !== month) item.warnings.push(`Date ${d} is outside the month you chose`)
       items.push(item)
+      for (const [f, kind] of spec.cols) if ((kind === 'num' || kind === 'int') && item.values[f] !== '' && item.values[f] != null) running[f] = (running[f] || 0) + Number(item.values[f])
       lastRow = r
     }
   }
-  return { items, used, skipped }
+  return { items, used, skipped, ignored }
 }
 
 const labelOf = (f) => f.replace(/_(on|g|kg|pct|c|id)$/, '').replace(/_/g, ' ')

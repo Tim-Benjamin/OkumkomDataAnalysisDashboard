@@ -1,15 +1,16 @@
-// Importer for the "FFAA inventory" workbook: one DONATED and one PURCHASED tab per month.
+// Importer for the "FFAA inventory" workbook: a DONATED and a PURCHASED tab per month (food received)
+// and, in the app's template, an ISSUED tab (food going out: distributed, spoiled, transferred).
 // The column layout changes from month to month, so columns are found by their header words.
 import { findCol, findHeaderRow, isBlank, monthOf, norm, text, toDate, toNumber } from './clean.js'
 
 const MONTH_PREFIX = { jan: 1, feb: 2, mar: 3, apr: 4, april: 4, may: 5, jun: 6, june: 6, jul: 7, july: 7, aug: 8, sep: 9, sept: 9, oct: 10, nov: 11, dec: 12 }
 
-// Which tabs hold receipts, and for which month
+// Which tabs hold receipts or issues, and for which month
 export function listInventorySheets(names) {
   return names
     .map((name) => {
       const n = norm(name)
-      const kind = n.includes('donated') ? 'donated' : n.includes('purchased') ? 'purchased' : null
+      const kind = n.includes('donated') ? 'donated' : n.includes('purchased') ? 'purchased' : n.includes('issued') || n.includes('stock out') ? 'issued' : null
       const m = MONTH_PREFIX[n.split(/[\s_]/)[0]]
       return kind ? { name, kind, monthNumber: m || null } : null
     })
@@ -61,10 +62,14 @@ export function parseFfaaInventory(sheets, { month, sheetNames }) {
   for (const name of Object.keys(sheets)) {
     const info = known.find((k) => k.name === name)
     if (!info) {
-      skipped.push({ sheet: name, reason: /dashboard/i.test(name) ? 'Dashboards are calculated by the app' : 'Not a DONATED or PURCHASED tab' })
+      skipped.push({ sheet: name, reason: /dashboard/i.test(name) ? 'Dashboards are calculated by the app' : 'Not a DONATED, PURCHASED or ISSUED tab' })
       continue
     }
     if (sheetNames && !sheetNames.includes(name)) continue
+    if (info.kind === 'issued') {
+      parseIssued(name, sheets[name], month, { items, used, skipped })
+      continue
+    }
 
     const rows = sheets[name]
     const h = findHeaderRow(rows, ['quantity'])
@@ -197,4 +202,106 @@ export function parseFfaaInventory(sheets, { month, sheetNames }) {
     }
   }
   return { items, used, skipped }
+}
+
+// ---------------------------------------------------------------------------
+// ISSUED tab: food going out. One row per product given out, spoiled or transferred.
+const REASONS = [
+  [/^distribut|^given|^issued/, 'distribution'],
+  [/^spoil|^expir|^damag|^rotten/, 'spoilage'],
+  [/^transfer/, 'transfer'],
+  [/^other/, 'other'],
+]
+
+function parseIssued(name, rows, month, { items, used, skipped }) {
+  const h = findHeaderRow(rows, ['quantity'])
+  if (h < 0) {
+    skipped.push({ sheet: name, reason: 'Could not find the header row' })
+    return
+  }
+  const header = rows[h]
+  const taken = new Set()
+  const col = (tests) => {
+    const i = findCol(header, tests, taken)
+    if (i >= 0) taken.add(i)
+    return i
+  }
+  // Order matters: the most specific headers are claimed first.
+  const c = {
+    totalWeight: col(['total weight', (h2) => h2.includes('total') && h2.includes('kg')]),
+    kgPerUnit: col(['uom kg', 'uom', (h2) => h2.includes('weight') && (h2.includes('unit') || h2.includes('per'))]),
+    recipientType: col(['recipient type', 'type of recipient']),
+    recipient: col(['given to', 'recipient', 'agency', 'school', 'beneficiary']),
+    dateOut: col(['date issued', 'date of issue', 'date given', 'date']),
+    reason: col(['reason']),
+    programme: col(['programme', 'program']),
+    product: col(['product', 'item', 'description']),
+    quantity: col(['quantity', 'qty']),
+    unit: col(['unit', 'units']),
+    remarks: col(['remarks', 'notes', 'comment']),
+  }
+  if (c.product < 0 || (c.quantity < 0 && c.totalWeight < 0)) {
+    skipped.push({ sheet: name, reason: 'Product or Quantity column not found' })
+    return
+  }
+  used.push(name)
+
+  let lastDate = ''
+  let lastRow = -10
+  for (let r = h + 1; r < rows.length; r++) {
+    const row = rows[r] || []
+    const product = text(row[c.product])
+    if (norm(row[0]).startsWith('total') || norm(product).startsWith('total')) break
+    if (!product) continue
+
+    const item = { typeKey: 'issues', sheet: name, row: r + 1, values: {}, refNames: { product_id: product }, refExtra: {}, warnings: [], errors: [] }
+
+    let d = toDate(row[c.dateOut], month, { unswap: true })
+    if (!d.value && !d.error && lastDate && lastRow === r - 1) d = { value: lastDate, warn: 'Date was blank; copied from the row above' }
+    if (d.value) lastDate = d.value
+    item.values.issued_on = d.value
+    if (d.warn) item.warnings.push(`Date: ${d.warn}`)
+    if (d.error) item.errors.push(`Date: ${d.error}`)
+
+    // Weight: Total Weight if filled, else Quantity × Weight per Unit.
+    const qty = c.quantity >= 0 ? toNumber(row[c.quantity]) : { value: '' }
+    const kg = c.kgPerUnit >= 0 ? toNumber(row[c.kgPerUnit]) : { value: '' }
+    const total = c.totalWeight >= 0 ? toNumber(row[c.totalWeight]) : { value: '' }
+    if (qty.error) item.errors.push(`Quantity: ${qty.error}`)
+    let kgPerUnit = kg.value
+    if (kgPerUnit !== '' && kg.unit === 'g') {
+      kgPerUnit = String(Number(kgPerUnit) / 1000)
+      item.warnings.push(`"${text(row[c.kgPerUnit])}" converted to kg`)
+    }
+    const calc = kgPerUnit !== '' && qty.value !== '' ? Number(kgPerUnit) * Number(qty.value) : null
+    let totalKg = total.value !== '' ? Number(total.value) : calc
+    if (total.value !== '' && calc != null && Math.abs(calc - Number(total.value)) > Math.max(0.01, Number(total.value) * 0.01)) {
+      item.warnings.push(`File total weight ${total.value} kg ≠ ${calc.toFixed(3)} kg calculated; the calculated value is used`)
+      totalKg = calc
+    }
+    if (totalKg == null) item.errors.push('Weight missing: fill Quantity and Weight per Unit, or Total Weight')
+    item.values.quantity = qty.value
+    item.values.total_kg = totalKg == null ? '' : String(Math.round(totalKg * 1000) / 1000)
+    item.values.kg_per_unit = kgPerUnit // not stored on the issue; used if the product is new
+    if (c.unit >= 0 && row[c.unit]) item.values.unit = text(row[c.unit])
+
+    // Reason
+    const rs = c.reason >= 0 ? norm(row[c.reason]) : ''
+    const hit = REASONS.find(([re]) => re.test(rs))
+    item.values.reason = rs ? hit?.[1] || 'other' : 'distribution'
+    if (rs && !hit) item.warnings.push(`Reason "${text(row[c.reason])}" read as Other`)
+
+    // Programme and who received it
+    const programme = c.programme >= 0 ? text(row[c.programme]) : ''
+    if (programme) item.refNames.programme_id = programme
+    const recipient = c.recipient >= 0 ? text(row[c.recipient]) : ''
+    if (recipient) item.refNames.partner_id = recipient
+    const type = c.recipientType >= 0 ? norm(row[c.recipientType]) : ''
+    item.refExtra.partner_kind = type.startsWith('school') ? 'school' : 'agency'
+
+    if (c.remarks >= 0 && text(row[c.remarks])) item.values.remarks = text(row[c.remarks])
+    if (month && item.values.issued_on && monthOf(item.values.issued_on) !== month) item.warnings.push(`Date ${item.values.issued_on} is outside the month you chose`)
+    items.push(item)
+    lastRow = r
+  }
 }

@@ -19,7 +19,7 @@ export const refKey = (field, name) => (field === 'batch_id' ? batchKey(name) : 
 // How each reference field is matched, and whether a missing name may be created.
 const REF_RULES = {
   bsf: {
-    batch_id: { table: 'bsf_batches', label: 'batch_code', group: 'Batches', create: 'batch', extra: 'source_file', alias: 'batch' },
+    batch_id: { table: 'bsf_batches', label: 'batch_code', group: 'Batches', create: 'batch', extra: 'source_file, source', alias: 'batch' },
     supplier_id: { table: 'ref_partners', label: 'name', filter: { workspace: 'bsf', kind: ['supplier'] }, group: 'Waste suppliers', create: { workspace: 'bsf', kind: 'supplier' }, alias: 'partner' },
     customer_id: { table: 'ref_partners', label: 'name', filter: { workspace: 'bsf', kind: ['customer'] }, group: 'Customers', create: { workspace: 'bsf', kind: 'customer' }, alias: 'partner' },
   },
@@ -107,7 +107,7 @@ export async function prepareImport({ workspace, fileName, items }) {
   const aliases = await loadAliases()
   for (const [field, rule] of Object.entries(rules)) {
     const rows = await loadAll(rule)
-    const map = new Map(rows.map((r) => [refKey(field, r[rule.label]), { id: r.id, name: r[rule.label], placeholder: isPlaceholderBatch(r) }]))
+    const map = new Map(rows.map((r) => [refKey(field, r[rule.label]), { id: r.id, name: r[rule.label], placeholder: isPlaceholderBatch(r), source: r.source }]))
     // Other spellings saved on the Names page (or by merging) point at the saved name.
     const byId = new Map(rows.map((r) => [r.id, map.get(refKey(field, r[rule.label]))]))
     for (const a of aliases) {
@@ -148,7 +148,7 @@ export async function prepareImport({ workspace, fileName, items }) {
   for (const it of items) {
     const type = getType(workspace, it.typeKey)
     const d = it.values[type.dateField]
-    if (it.typeKey !== 'batches' && /^\d{4}-\d{2}-\d{2}$/.test(d || '')) (covered[it.typeKey] ||= new Set()).add(d.slice(0, 7))
+    if (/^\d{4}-\d{2}-\d{2}$/.test(d || '')) (covered[it.typeKey] ||= new Set()).add(d.slice(0, 7))
   }
   const overlaps = []
   for (const [typeKey, months] of Object.entries(covered)) {
@@ -219,13 +219,16 @@ export async function prepareImport({ workspace, fileName, items }) {
     if (fillBatchId) warnings.push(`Batch ${savedBatch.name} was created earlier from another month's file with only its ID; this row fills in its details`)
     else if (savedBatch && nameKey(savedBatch.name) !== nameKey(values.batch_code)) warnings.push(`Same batch as the saved "${savedBatch.name}" (written differently)`)
     const exists = !!savedBatch && !fillBatchId
+    // An imported batch that is already saved can be updated from this row when its month is replaced.
+    // Batches typed into the app are never changed by an import.
+    const updateBatchId = exists && savedBatch.source === 'import' ? savedBatch.id : null
 
     // cleanStatus ignores "already imported", so Replace mode can bring those rows back.
     const cleanStatus = errors.length ? 'error' : warnings.length ? 'warning' : 'ok'
     const status = exists ? 'exists' : dupe ? 'duplicate' : cleanStatus
     const month = (values[type.dateField] || '').slice(0, 7)
 
-    return { id: idx, typeKey: it.typeKey, sheet: it.sheet, row: it.row, sourceFile: src, sourceRow, rowHash, month, values, display, warnings, errors, status, cleanStatus, dupe, fillBatchId, fixField: missingRef?.name || null }
+    return { id: idx, typeKey: it.typeKey, sheet: it.sheet, row: it.row, sourceFile: src, sourceRow, rowHash, month, values, display, warnings, errors, status, cleanStatus, dupe, fillBatchId, updateBatchId, fixField: missingRef?.name || null }
   })
 
   // For each month that already has imported records: how many rows in this file are new or changed?
@@ -255,155 +258,95 @@ export function applyFix(workspace, row, field, value) {
 
 // ---------------------------------------------------------------------------
 // replaceMonths: [{ typeKey, month }] whose previously IMPORTED records are deleted first (admins only).
+// With Replace ticked for a month, rows already imported come back in, and saved imported
+// batches are updated from the file instead of being skipped.
 export function effectiveStatus(r, replaceSet) {
-  if (r.status === 'duplicate' && replaceSet?.has(`${r.typeKey}|${r.month}`)) return r.cleanStatus
+  if (!replaceSet?.has(`${r.typeKey}|${r.month}`)) return r.status
+  if (r.status === 'duplicate') return r.cleanStatus
+  if (r.status === 'exists' && r.updateBatchId) return r.cleanStatus
   return r.status
 }
 
-export async function runImport({ workspace, kind, fileName, month, sheets, prepared, pending, onProgress, replaceMonths = [] }) {
-  const replaceSet = new Set(replaceMonths.map((x) => `${x.typeKey}|${x.month}`))
-  const toSave = prepared.filter((r) => ['ok', 'warning'].includes(effectiveStatus(r, replaceSet)))
-
-  // Replace: remove the imported records of those months first. Typed-in records are never touched.
-  let replaced = 0
-  for (const { typeKey, month: m } of replaceMonths) {
-    const type = getType(workspace, typeKey)
-    const [a, b] = monthRangeOf(m)
-    const { data, error } = await supabase.from(type.table).delete().eq('source', 'import').gte(type.dateField, a).lt(type.dateField, b).select('id')
-    if (error) throw new Error(`Could not remove the old ${type.label.toLowerCase()} for ${m}: ${error.message}`)
-    replaced += data?.length || 0
-    invalidateTable(type.table)
+// Thrown when some rows could not be saved. Nothing was saved; `failed` lists the rows and why.
+export class ImportBlocked extends Error {
+  constructor(failed) {
+    super(`${failed.length} row${failed.length === 1 ? '' : 's'} could not be saved, so nothing was saved`)
+    this.failed = failed
   }
+}
 
+// The whole import is sent to the database function run_import() (migration 009) and saved
+// in ONE transaction: Replace deletions, new names, batches, records and the import log.
+// If any row fails, nothing is saved. `exclude` = prepared row ids to leave out.
+export async function runImport({ workspace, kind, fileName, month, sheets, prepared, pending, onProgress, replaceMonths = [], exclude = [] }) {
+  const replaceSet = new Set(replaceMonths.map((x) => `${x.typeKey}|${x.month}`))
+  const left = new Set(exclude)
+  const toSave = prepared.filter((r) => !left.has(r.id) && ['ok', 'warning'].includes(effectiveStatus(r, replaceSet)))
   const neededKeys = new Set(toSave.flatMap((r) => Object.values(r.values).filter((v) => typeof v === 'string' && v.startsWith('new:')).map((v) => v.slice(4))))
-  const idFor = new Map() // pending key -> real id
-  const created = []
-  let step = 0
-  const total = neededKeys.size + toSave.length
-  const tick = (n = 1) => onProgress?.(Math.min(1, (step += n) / Math.max(1, total)))
-
   const rules = REF_RULES[workspace]
+  onProgress?.(0.15)
 
-  // 1. Create new names (not batches yet). Products need their category id.
+  // New names (not batches). Products need their category id.
   const { data: cats } = workspace === 'ffaa' ? await supabase.from('ffaa_categories').select('id, name') : { data: [] }
   const catId = new Map((cats || []).map((c) => [nameKey(c.name), c.id]))
-  for (const p of pending) {
-    if (!neededKeys.has(p.key) || p.field === 'batch_id') continue
-    const rule = rules[p.field]
-    const payload = { ...p.payload }
-    if ('_category' in payload) {
-      payload.category_id = catId.get(nameKey(payload._category)) || null
-      delete payload._category
-    }
-    const { data, error } = await supabase.from(rule.table).insert(payload).select('id').single()
-    if (error) throw new Error(`Could not create ${p.group.toLowerCase().slice(0, -1)} "${p.name}": ${error.message}`)
-    idFor.set(p.key, data.id)
-    created.push({ group: p.group, name: p.name })
-    invalidateTable(rule.table)
-    tick()
-  }
-
-  const resolveValues = (values) => {
-    const out = { ...values }
-    for (const [k, v] of Object.entries(out)) if (typeof v === 'string' && v.startsWith('new:')) out[k] = idFor.get(v.slice(4)) ?? null
-    return out
-  }
-
-  const insertRows = async (table, rows) => {
-    let saved = 0
-    const failed = []
-    for (let i = 0; i < rows.length; i += 100) {
-      const chunk = rows.slice(i, i + 100)
-      const { data, error } = await supabase.from(table).insert(chunk.map((r) => r.payload)).select('id')
-      if (!error) {
-        chunk.forEach((r, j) => (r.newId = data[j]?.id))
-        saved += chunk.length
-        tick(chunk.length)
-        continue
+  const names = pending
+    .filter((p) => neededKeys.has(p.key) && p.field !== 'batch_id' && p.payload)
+    .map((p) => {
+      const payload = { ...p.payload }
+      if ('_category' in payload) {
+        payload.category_id = catId.get(nameKey(payload._category)) || null
+        delete payload._category
       }
-      // A bad row fails the whole chunk; retry one by one to find it.
-      for (const r of chunk) {
-        const res = await supabase.from(table).insert(r.payload).select('id').single()
-        if (res.error) failed.push({ ...r.row, reason: res.error.message })
-        else {
-          r.newId = res.data.id
-          saved++
-        }
-        tick()
-      }
-    }
-    return { saved, failed }
-  }
+      return { key: p.key, table: rules[p.field].table, group: p.group, name: p.name, payload }
+    })
 
-  const build = (r) => {
-    const type = getType(workspace, r.typeKey)
-    return { row: r, payload: { ...toPayload(type, resolveValues(r.values)), source: 'import', source_file: r.sourceFile, source_row: r.sourceRow, row_hash: r.rowHash } }
-  }
+  // Payloads keep "new:<key>" for names made in this import; the database swaps in the real ids.
+  const payloadOf = (r) => ({ ...toPayload(getType(workspace, r.typeKey), r.values), source: 'import', source_file: r.sourceFile, source_row: r.sourceRow, row_hash: r.rowHash })
 
-  const summary = {}
-  const failedAll = []
+  const batches = toSave
+    .filter((r) => r.typeKey === 'batches')
+    .map((r) => {
+      const payload = payloadOf(r)
+      if (r.fillBatchId) return { ref: r.id, mode: 'fill', id: r.fillBatchId, payload }
+      if (r.updateBatchId) return { ref: r.id, mode: 'update', id: r.updateBatchId, payload }
+      return { ref: r.id, mode: 'insert', key: `batch_id|${batchKey(payload.batch_code)}`, payload }
+    })
 
-  // 2. Batches first: rows from the Incubation tab, then batches only mentioned elsewhere.
-  if (workspace === 'bsf') {
-    const allBatchRows = toSave.filter((r) => r.typeKey === 'batches').map(build)
-    const batchRows = allBatchRows.filter((b) => !b.row.fillBatchId)
-    const res = await insertRows('bsf_batches', batchRows)
-    summary.batches = res.saved
-    failedAll.push(...res.failed)
-    for (const b of batchRows) if (b.newId) idFor.set(`batch_id|${batchKey(b.payload.batch_code)}`, b.newId)
+  const placeholders = pending
+    .filter((p) => p.field === 'batch_id' && neededKeys.has(p.key) && p.payload) // no payload: defined in the file's Incubation tab
+    .map((p) => ({ key: p.key, name: p.name, payload: { ...p.payload, source: 'import', source_file: sourceFile(fileName, PLACEHOLDER_SHEET) } }))
 
-    // Placeholders made by an earlier import: fill in the details from this file's Incubation tab.
-    let filled = 0
-    for (const b of allBatchRows.filter((x) => x.row.fillBatchId)) {
-      const { batch_code: _code, ...details } = b.payload
-      const { error } = await supabase.from('bsf_batches').update(details).eq('id', b.row.fillBatchId)
-      if (error) failedAll.push({ ...b.row, reason: error.message })
-      else filled++
-      tick()
-    }
-    if (filled) summary.batches_filled = filled
+  const records = toSave.filter((r) => r.typeKey !== 'batches').map((r) => ({ ref: r.id, type: r.typeKey, payload: payloadOf(r) }))
 
-    for (const p of pending.filter((x) => x.field === 'batch_id' && neededKeys.has(x.key) && !idFor.has(x.key))) {
-      if (!p.payload) continue // defined in the file but its row was skipped
-      const { data, error } = await supabase
-        .from('bsf_batches')
-        .insert({ ...p.payload, source: 'import', source_file: sourceFile(fileName, PLACEHOLDER_SHEET) })
-        .select('id')
-        .single()
-      if (error) throw new Error(`Could not create batch ${p.name}: ${error.message}`)
-      idFor.set(p.key, data.id)
-      created.push({ group: 'Batches', name: p.name })
-      tick()
-    }
-    invalidateTable('bsf_batches')
-  }
-
-  // 3. Everything else, grouped by table
-  const groups = {}
-  for (const r of toSave) if (r.typeKey !== 'batches') (groups[r.typeKey] ||= []).push(r)
-  for (const [typeKey, rows] of Object.entries(groups)) {
-    const type = getType(workspace, typeKey)
-    const res = await insertRows(type.table, rows.map(build))
-    summary[typeKey] = res.saved
-    failedAll.push(...res.failed)
-    invalidateTable(type.table)
-  }
-
-  const imported = Object.values(summary).reduce((a, b) => a + b, 0)
-  await supabase.from('import_runs').insert({
-    workspace,
-    kind,
-    file_name: fileName,
-    month,
-    sheets,
-    rows_found: prepared.length,
-    rows_imported: imported,
-    rows_skipped: prepared.length - toSave.length,
-    rows_failed: failedAll.length,
-    names_created: created,
-    summary: { ...summary, ...(replaced ? { replaced_records: replaced, replaced_months: replaceMonths } : {}) },
+  onProgress?.(0.35)
+  const { data, error } = await supabase.rpc('run_import', {
+    p_plan: {
+      workspace,
+      kind,
+      file_name: fileName,
+      month,
+      sheets,
+      rows_found: prepared.length,
+      rows_skipped: prepared.length - toSave.length,
+      replace: replaceMonths.map((x) => ({ type: x.typeKey, month: x.month })),
+      names,
+      batches,
+      placeholders,
+      records,
+    },
   })
-  invalidateTable('import_runs')
+  if (error) {
+    if (/run_import/.test(error.message) && /function|schema cache/i.test(error.message)) {
+      throw new Error('the database needs updating: run supabase/migrations/009_atomic_import.sql (SETUP.md, step 16)')
+    }
+    throw new Error(error.message)
+  }
+  if (!data.ok) {
+    const byId = new Map(prepared.map((r) => [r.id, r]))
+    throw new ImportBlocked(data.failed.map((f) => ({ ...byId.get(f.ref), reason: f.reason })))
+  }
+
+  for (const t of new Set([...toSave.map((r) => getType(workspace, r.typeKey).table), ...names.map((n) => n.table), 'bsf_batches', 'import_runs'])) invalidateTable(t)
   onProgress?.(1)
-  return { imported, skipped: prepared.length - toSave.length, failed: failedAll, created, summary, replaced }
+  return { imported: data.imported, skipped: prepared.length - toSave.length, failed: [], created: data.created, summary: data.summary, replaced: data.replaced }
 }

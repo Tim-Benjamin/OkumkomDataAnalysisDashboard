@@ -7,13 +7,20 @@ import { supabase } from '../lib/supabase'
 import { WORKSPACES } from '../lib/workspaces'
 import { getType } from '../lib/recordTypes'
 import { formatDate, formatMonth, thisMonth, todayISO } from '../lib/dates'
+import { prevKey } from '../lib/periods'
 import { parseBsfMonthly } from '../lib/importers/bsfMonthly'
 import { parseFfaaInventory, listInventorySheets } from '../lib/importers/ffaaInventory'
 import { parseFfaaBeneficiary, listBeneficiarySheets } from '../lib/importers/ffaaBeneficiary'
-import { applyFix, effectiveStatus, prepareImport, runImport } from '../lib/importers/resolve'
+import { applyFix, effectiveStatus, prepareImport, runImport, ImportBlocked } from '../lib/importers/resolve'
 import { checkWorkbook, discrepancyRows } from '../lib/importers/workbookCheck'
 import { addWorkingDays } from '../lib/quality'
 import WorkbookCheck from '../components/WorkbookCheck'
+import ClearMonth from '../components/ClearMonth'
+import TemplateDownload from '../components/TemplateDownload'
+import GapList from '../components/GapList'
+import { gapsFromPrepared } from '../lib/gaps'
+import { loadStockContext, stockShortfalls } from '../lib/stockCheck'
+import { fetchAll } from '../lib/useRecords'
 import { useAuth } from '../context/AuthContext'
 import { RefreshCcw } from 'lucide-react'
 import { PageHeader } from '../components/ui'
@@ -32,7 +39,7 @@ const KINDS = {
     {
       key: 'ffaa_inventory',
       title: 'Inventory workbook',
-      subtitle: 'The month\'s DONATED and PURCHASED tabs. Dashboard tabs are skipped; the app calculates them.',
+      subtitle: 'The month\'s DONATED and PURCHASED tabs (food received) and ISSUED tab (food going out). Dashboard tabs are skipped; the app calculates them.',
       parse: parseFfaaInventory,
       pickSheets: (names, month) => {
         const m = Number(month.slice(5))
@@ -96,7 +103,9 @@ export default function Import() {
   const kinds = KINDS[workspace]
 
   const [kind, setKind] = useState(kinds[0])
-  const [month, setMonth] = useState(thisMonth())
+  // A month's file is imported after the month ends, so start on last month.
+  const [month, setMonth] = useState(() => prevKey('monthly', thisMonth()))
+  const [monthHint, setMonthHint] = useState(null) // { month, count, total } when most rows are dated in another month
   const [file, setFile] = useState(null)
   const [sheetList, setSheetList] = useState(null) // [{name,label,checked}]
   const [phase, setPhase] = useState('choose') // choose | sheets | reading | preview | importing | done
@@ -111,6 +120,8 @@ export default function Import() {
   const st = (r) => effectiveStatus(r, replaceSet)
   const [progress, setProgress] = useState(0)
   const [result, setResult] = useState(null)
+  const [blocked, setBlocked] = useState(null) // rows the database refused; nothing was saved
+  const [stockCtx, setStockCtx] = useState(null) // FFAA: stock before the month, for the stock check
   const [history, setHistory] = useState([])
   const [wbCheck, setWbCheck] = useState(null)
   const [logged, setLogged] = useState(null)
@@ -137,12 +148,14 @@ export default function Import() {
     setParsed(null)
     setPlan(null)
     setResult(null)
+    setBlocked(null)
     setError(null)
     setFilter('all')
     setReplace({})
     setProgress(0)
     setWbCheck(null)
     setLogged(null)
+    setMonthHint(null)
     setPhase('choose')
   }
 
@@ -166,20 +179,34 @@ export default function Import() {
     }
   }
 
-  const check = async (f = file, names = sheetList?.filter((s) => s.checked).map((s) => s.name)) => {
+  const check = async (f = file, names = sheetList?.filter((s) => s.checked).map((s) => s.name), m = month) => {
     if (!names?.length) return setError('Tick at least one tab.')
     setPhase('reading')
     setError(null)
     try {
       const sheets = await readWorkbook(f, names)
-      const res = kind.parse(sheets, { month, sheetNames: names })
+      const res = kind.parse(sheets, { month: m, sheetNames: names })
       if (!res.items.length) {
         setPhase(sheetList ? 'sheets' : 'choose')
         return setError(`No records found in ${res.used.length ? res.used.join(', ') : 'the file'}. ${res.skipped.map((s) => `${s.sheet}: ${s.reason}`).join('. ')}`)
       }
       setParsed(res)
-      setWbCheck(checkWorkbook(kind.key, sheets, res.items))
-      setPlan(await prepareImport({ workspace, fileName: f.name, items: res.items }))
+      const prepared = await prepareImport({ workspace, fileName: f.name, items: res.items })
+      setWbCheck(checkWorkbook(kind.key, sheets, prepared.prepared, { month: m, ignored: res.ignored || [] }))
+      setStockCtx(null)
+      if (prepared.prepared.some((r) => r.typeKey === 'issues')) {
+        loadStockContext(supabase, fetchAll, prepared.prepared, m)
+          .then(setStockCtx)
+          .catch((e) => setStockCtx({ error: e.message }))
+      }
+      // Most rows dated in another month usually means the wrong month was picked. That matters:
+      // dates the spreadsheet stored with day and month swapped are only put right for the month picked.
+      const byMonth = {}
+      for (const r of prepared.prepared) if (r.month) byMonth[r.month] = (byMonth[r.month] || 0) + 1
+      const [top, count] = Object.entries(byMonth).sort((a, b) => b[1] - a[1])[0] || []
+      const total = prepared.prepared.filter((r) => r.month).length
+      setMonthHint(top && top !== m && count * 2 > total ? { month: top, count, total } : null)
+      setPlan(prepared)
       setPhase('preview')
     } catch (e) {
       setError(e.message)
@@ -212,9 +239,11 @@ export default function Import() {
     setPlan((p) => ({ ...p, prepared: p.prepared.map((r) => (r.id === row.id ? applyFix(workspace, r, field, value) : r)) }))
   }
 
-  const doImport = async () => {
+  const doImport = async (exclude = []) => {
     setPhase('importing')
     setError(null)
+    setBlocked(null)
+    setProgress(0)
     try {
       const res = await runImport({
         workspace,
@@ -226,13 +255,15 @@ export default function Import() {
         pending: plan.pending,
         onProgress: setProgress,
         replaceMonths: [...replaceSet].map((k) => ({ typeKey: k.split('|')[0], month: k.split('|')[1] })),
+        exclude,
       })
       setResult(res)
       setPhase('done')
       loadHistory()
       logDifferences()
     } catch (e) {
-      setError(`Import stopped: ${e.message}. Nothing after this point was saved; rows already saved are kept and will show as "Already imported" if you try again.`)
+      if (e instanceof ImportBlocked) setBlocked({ rows: e.failed, excluded: exclude })
+      else setError(`Import stopped: ${e.message}. Nothing was saved, so you can fix the problem and try again.`)
       setPhase('preview')
     }
   }
@@ -381,6 +412,9 @@ export default function Import() {
         </motion.div>
       )}
 
+      {(phase === 'choose' || phase === 'sheets') && <TemplateDownload workspace={workspace} month={month} />}
+      {isAdmin && (phase === 'choose' || phase === 'sheets') && <ClearMonth workspace={workspace} month={month} onCleared={loadHistory} />}
+
       {/* ---------- Step 4: preview ---------- */}
       {(phase === 'preview' || phase === 'importing') && plan && (
         <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }}>
@@ -409,7 +443,69 @@ export default function Import() {
             ))}
           </div>
 
-          <WorkbookCheck check={wbCheck} />
+          {blocked && (
+            <div className="card mb-4 border-[#B4441B]/40 bg-red-50/60 p-5">
+              <p className="flex items-center gap-2 font-bold text-[#8a2f10]"><XCircle size={17} /> Nothing was saved: {blocked.rows.length} row{blocked.rows.length === 1 ? '' : 's'} could not be saved</p>
+              <p className="mt-1 text-sm">An import saves completely or not at all, so the database is exactly as it was. Fix these rows in the file and upload it again, or import everything else without them.</p>
+              <div className="mt-3 max-h-56 overflow-y-auto rounded-xl bg-white/70 p-3 text-sm" data-lenis-prevent>
+                {blocked.rows.slice(0, 50).map((f, i) => (
+                  <p key={i}><span className="font-semibold">{String(f.sheet ?? '').trim()} row {f.row}:</span> {f.reason}</p>
+                ))}
+                {blocked.rows.length > 50 && <p className="text-brand-muted">… and {blocked.rows.length - 50} more</p>}
+              </div>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <button className="btn-orange" disabled={phase === 'importing'} onClick={() => doImport([...blocked.excluded, ...blocked.rows.map((f) => f.id)])}>
+                  Import the rest without {blocked.rows.length === 1 ? 'this row' : `these ${blocked.rows.length} rows`}
+                </button>
+                <button className="btn-ghost" onClick={() => setBlocked(null)}>Close</button>
+              </div>
+            </div>
+          )}
+
+          {monthHint && (
+            <div className="card mb-4 border-[#B4441B]/40 bg-red-50/60 p-5">
+              <p className="flex items-center gap-2 font-bold text-[#8a2f10]"><AlertTriangle size={17} /> Is this the {formatMonth(monthHint.month)} file?</p>
+              <p className="mt-1 text-sm">
+                {monthHint.count} of {monthHint.total} rows are dated {formatMonth(monthHint.month)}, but you chose <strong>{formatMonth(month)}</strong>. Dates the spreadsheet stored with day and month swapped (3 Nov saved as 11 Mar) are only put right for the month you choose, so with {formatMonth(month)} some rows would be saved in the wrong month.
+              </p>
+              <button
+                className="btn-green mt-3"
+                disabled={phase === 'importing'}
+                onClick={async () => {
+                  setMonth(monthHint.month)
+                  setReplace({})
+                  // Same tabs as before: the ticked ones, or (BSF) every tab, so the summary tabs are read for the workbook check.
+                  const names = sheetList ? sheetList.filter((x) => x.checked).map((x) => x.name) : await readSheetNames(file)
+                  check(file, names, monthHint.month)
+                }}
+              >
+                Use {formatMonth(monthHint.month)} and check again
+              </button>
+            </div>
+          )}
+
+          <WorkbookCheck check={wbCheck} month={month} />
+
+          {plan.prepared?.some((r) => r.typeKey === 'issues') && (
+            stockCtx?.error ? (
+              <div className="card mb-4 p-5 text-sm text-red-700">Could not check stock: {stockCtx.error}</div>
+            ) : !stockCtx ? (
+              <div className="card mb-4 flex items-center gap-2 p-5 text-sm text-brand-muted"><Loader2 size={15} className="animate-spin" /> Checking stock…</div>
+            ) : (
+              <GapList
+                gaps={stockShortfalls(plan.prepared, month, stockCtx)}
+                title="Stock check"
+                subtitle="Rows that give out more of a product than is in stock on that day. Stock = records in the app before this month + this file's rows, in date order. Food received before records started in the app is not known, so early months can show shortfalls that aren't real."
+                empty="No row gives out more than is in stock."
+              />
+            )
+          )}
+
+          <GapList
+            gaps={plan.prepared?.length ? gapsFromPrepared(workspace, plan.prepared, month, todayISO()) : null}
+            title={`Possible gaps in ${formatMonth(month)}`}
+            subtitle="Weeks or rows where something looks missing from this file. Not errors: the rows still import. Check them with whoever keeps the log."
+          />
 
           {plan.overlaps?.length > 0 && (
             <div className="card mb-4 p-5">
@@ -420,7 +516,7 @@ export default function Import() {
               <div className="flex flex-col gap-2">
                 {plan.overlaps.map((o) => {
                   const k = `${o.typeKey}|${o.month}`
-                  const risky = o.newOrChanged > 0
+                  const risky = o.typeKey !== 'batches' && o.newOrChanged > 0
                   return (
                     <div key={k} className={`flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3 ${replace[k] ? 'border-brand-orange bg-brand-orange/10' : risky ? 'border-brand-orange/50' : 'border-brand-line'}`}>
                       <div className="text-sm">
@@ -432,7 +528,7 @@ export default function Import() {
                       {isAdmin ? (
                         <label className="flex cursor-pointer items-center gap-2 text-sm font-semibold">
                           <input type="checkbox" className="h-4 w-4 accent-brand-orange" checked={!!replace[k]} onChange={() => setReplace((r) => ({ ...r, [k]: !r[k] }))} />
-                          Replace {formatMonth(o.month)}
+                          {o.typeKey === 'batches' ? 'Update saved batches' : `Replace ${formatMonth(o.month)}`}
                         </label>
                       ) : (
                         risky && <span className="text-xs text-[#7a4f00]">If these are edits, ask an admin to replace this month</span>
@@ -509,7 +605,8 @@ export default function Import() {
                               <p key={m} className="text-[#7a4f00]">{m}</p>
                             ))}
                             {st(r) === 'duplicate' && <p className="text-brand-muted">Already imported: same tab and same values. Skipped so it isn't counted twice.</p>}
-                            {r.status === 'exists' && <p className="text-brand-muted">A batch with this ID is already saved.</p>}
+                            {r.status === 'exists' && st(r) === 'exists' && <p className="text-brand-muted">A batch with this ID is already saved.{r.updateBatchId && isAdmin ? ' Tick "Update saved batches" above to update it from this file.' : ''}</p>}
+                            {r.status === 'exists' && st(r) !== 'exists' && <p className="text-brand-green">Will update the saved batch with this row's details.</p>}
                             {r.fillBatchId && st(r) !== 'duplicate' && <p className="text-brand-green">Will fill in the saved batch, not add a new one.</p>}
                             {r.fixed && <p className="text-brand-green">Fixed here.</p>}
                           </td>
@@ -541,7 +638,7 @@ export default function Import() {
                     {counts.error > 0 && <span className="text-white/70"> · {counts.error} need fixing and will be skipped</span>}
                     {neededPending.length > 0 && <span className="text-white/70"> · {neededPending.length} new name{neededPending.length === 1 ? '' : 's'}</span>}
                     {(() => {
-                      const risky = (plan.overlaps || []).filter((o) => o.newOrChanged > 0 && !replaceSet.has(`${o.typeKey}|${o.month}`))
+                      const risky = (plan.overlaps || []).filter((o) => o.typeKey !== 'batches' && o.newOrChanged > 0 && !replaceSet.has(`${o.typeKey}|${o.month}`))
                       const n = risky.reduce((x, o) => x + o.newOrChanged, 0)
                       return n > 0 ? (
                         <span className="mt-1 block text-brand-orange">
@@ -550,7 +647,7 @@ export default function Import() {
                       ) : null
                     })()}
                   </p>
-                  <button className="btn-orange" disabled={toImport === 0} onClick={doImport}>Import {toImport} records</button>
+                  <button className="btn-orange" disabled={toImport === 0} onClick={() => doImport()}>Import {toImport} records</button>
                 </>
               )}
             </div>
@@ -573,7 +670,7 @@ export default function Import() {
           </p>
           <div className="mt-5 flex flex-wrap justify-center gap-2">
             {Object.entries(result.summary).map(([k, n]) => (
-              <span key={k} className="badge bg-brand-cream text-brand-ink">{k === 'batches_filled' ? 'Batches filled in' : getType(workspace, k)?.label || k}: {n}</span>
+              <span key={k} className="badge bg-brand-cream text-brand-ink">{k === 'batches_filled' ? 'Batches filled in' : k === 'batches_updated' ? 'Batches updated' : getType(workspace, k)?.label || k}: {n}</span>
             ))}
           </div>
           {wbCheck?.lines.some((l) => !l.ok) && (

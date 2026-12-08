@@ -12,11 +12,26 @@ const round = (v, d = 2) => Math.round(v * 10 ** d) / 10 ** d
 // Differences smaller than this are rounding, not discrepancies.
 const TOLERANCE = { kg: 0.05, g: 0.5, GHS: 0.5 }
 
+// Does the breakdown account for the whole difference? (diff = rows − workbook)
+function explainedBy(l, diff) {
+  const p = l.parts || {}
+  const tol = TOLERANCE[l.unit] ?? 0.05
+  const options = [
+    ['ignored', -(p.ignored?.amount || 0)],
+    ['needsFix', p.needsFix?.amount || 0],
+    ['otherMonth', p.otherMonth?.amount || 0],
+    ['needsFix+otherMonth', (p.needsFix?.amount || 0) + (p.otherMonth?.amount || 0)],
+    ['all', (p.needsFix?.amount || 0) + (p.otherMonth?.amount || 0) - (p.ignored?.amount || 0)],
+  ]
+  const hit = options.find(([, v]) => v !== 0 && Math.abs(v - diff) <= tol)
+  return hit ? hit[0] : null
+}
+
 function finish(lines) {
   return lines.map((l) => {
     const diff = l.rows - l.workbook
     const ok = Math.abs(diff) <= (TOLERANCE[l.unit] ?? 0.05)
-    return { ...l, rows: round(l.rows, 3), workbook: round(l.workbook, 3), diff: round(diff, 3), ok }
+    return { ...l, rows: round(l.rows, 3), workbook: round(l.workbook, 3), diff: round(diff, 3), ok, explained: ok ? null : explainedBy(l, diff) }
   })
 }
 
@@ -31,7 +46,27 @@ const BSF_SUMMARY = [
   { re: /total frass packaged/, label: 'Frass packaged', unit: 'kg', typeKey: 'frass', field: 'packaged_kg', tab: 'Frass Processing' },
 ]
 
-function checkBsf(sheets, items) {
+// Where a figure's rows came from, so a difference can be explained.
+//   needsFix:   read and counted, but these rows can't be imported until fixed
+//   otherMonth: read and counted, but dated outside the month chosen for the import
+//   ignored:    NOT counted: rows with numbers the importer skipped (no date or name, below the TOTAL row)
+const tag = (r) => `${String(r.sheet).trim()} row ${r.row}`
+
+function explain(m, rows, ctx) {
+  const val = (r) => Number(r.values[m.field]) || 0
+  const part = (list) => ({ amount: list.reduce((a, r) => a + val(r), 0), rows: list.map(tag) })
+  const mine = rows.filter((r) => r.typeKey === m.typeKey && val(r) !== 0)
+  const needsFix = mine.filter((r) => (r.cleanStatus ?? (r.errors?.length ? 'error' : 'ok')) === 'error')
+  const otherMonth = ctx.month ? mine.filter((r) => !needsFix.includes(r) && r.month && r.month !== ctx.month) : []
+  const ignored = (ctx.ignored || []).filter((r) => r.typeKey === m.typeKey && val(r) !== 0)
+  const out = {}
+  if (needsFix.length) out.needsFix = part(needsFix)
+  if (otherMonth.length) out.otherMonth = part(otherMonth)
+  if (ignored.length) out.ignored = { ...part(ignored), reasons: [...new Set(ignored.map((r) => r.reason))] }
+  return out
+}
+
+function checkBsf(sheets, items, ctx = {}) {
   const name = Object.keys(sheets).find((s) => /monthly\s*summary/i.test(s))
   if (!name) return { lines: [], note: 'No "Monthly Summary" tab in this file, so there was nothing to compare with.' }
   const rows = sheets[name]
@@ -42,7 +77,7 @@ function checkBsf(sheets, items) {
     const wb = row.slice(1).map(num).find((v) => v != null)
     if (wb == null) continue
     const sum = items.filter((it) => it.typeKey === m.typeKey).reduce((a, it) => a + (Number(it.values[m.field]) || 0), 0)
-    lines.push({ label: m.label, unit: m.unit, workbook: wb, rows: sum, where: `${name.trim()} vs ${m.tab}`, dataset: m.tab })
+    lines.push({ label: m.label, unit: m.unit, workbook: wb, rows: sum, where: `${name.trim()} vs ${m.tab}`, dataset: m.tab, parts: explain(m, items, ctx) })
   }
   return { lines: finish(lines), source: name.trim() }
 }
@@ -52,7 +87,7 @@ function checkBsf(sheets, items) {
 function checkFfaa(sheets) {
   const lines = []
   for (const [name, rows] of Object.entries(sheets)) {
-    if (!/donat|purchas/i.test(name)) continue
+    if (!/donat|purchas|issued/i.test(name)) continue
     const h = rows.findIndex((r) => (r || []).some((c) => norm(c).includes('total weight')))
     if (h < 0) continue
     const header = rows[h].map(norm)
@@ -63,7 +98,7 @@ function checkFfaa(sheets) {
     if (t < 0) continue
     const body = rows.slice(h + 1, t)
     const sumCol = (c) => body.reduce((a, r) => a + (num(r?.[c]) || 0), 0)
-    const kind = /donat/i.test(name) ? 'donated' : 'purchased'
+    const kind = /donat/i.test(name) ? 'donated' : /purchas/i.test(name) ? 'purchased' : 'given out'
     const wbKg = num(rows[t][wCol])
     if (wbKg != null) lines.push({ label: `Total weight, ${kind}`, unit: 'kg', workbook: wbKg, rows: sumCol(wCol), where: `${name.trim()}, TOTAL row`, dataset: name.trim() })
     const wbVal = pCol >= 0 ? num(rows[t][pCol]) : null
@@ -72,8 +107,10 @@ function checkFfaa(sheets) {
   return { lines: finish(lines), note: lines.length ? null : 'No TOTAL rows found in the ticked tabs.' }
 }
 
-export function checkWorkbook(kindKey, sheets, items) {
-  if (kindKey === 'bsf_monthly') return checkBsf(sheets, items)
+// items: the rows read from the file (prepared rows from resolve.js, so their status is known).
+// ctx: { month, ignored } — ignored rows come from the parser.
+export function checkWorkbook(kindKey, sheets, items, ctx = {}) {
+  if (kindKey === 'bsf_monthly') return checkBsf(sheets, items, ctx)
   if (kindKey === 'ffaa_inventory') return checkFfaa(sheets)
   return null
 }

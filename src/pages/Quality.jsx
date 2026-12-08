@@ -13,12 +13,15 @@ import { DISCREPANCY_STATUS, DISCREPANCY_TYPE, KPIS, SOURCE_TYPE, UNIT_LABEL, di
 import { PageHeader } from '../components/ui'
 import { fmt } from '../components/charts'
 import RecordForm from '../components/records/RecordForm'
+import GapList from '../components/GapList'
+import { gapsFromRecords } from '../lib/gaps'
 
 const TABS = [
   { key: 'discrepancies', label: 'Discrepancy register' },
   { key: 'sources', label: 'Data sources' },
   { key: 'kpis', label: 'KPI tracker', perm: 'quality.edit' },
   { key: 'completeness', label: 'Completeness' },
+  { key: 'gaps', label: 'Gaps' },
 ]
 
 const WS_LABEL = { bsf: 'BSF', ffaa: 'FFAA' }
@@ -433,6 +436,44 @@ function Completeness({ month, setMonth, bsf, ffaa }) {
   )
 }
 
+// ------------------------------------------------------------------ gaps
+function Gaps({ month, setMonth, bsf, ffaa }) {
+  const today = todayISO()
+  return (
+    <div>
+      <label className="mb-4 inline-flex items-center gap-2 rounded-pill bg-brand-paper px-3 py-1.5 shadow-card">
+        <span className="text-sm text-brand-muted">Month</span>
+        <input type="month" className="bg-transparent text-sm font-semibold outline-none" value={month} onChange={(e) => e.target.value && setMonth(e.target.value)} />
+      </label>
+      <div className="grid gap-4 xl:grid-cols-2">
+        {[
+          ['Okumkom BSF Farm', 'bsf', bsf],
+          ['Food For All Africa', 'ffaa', ffaa],
+        ]
+          .filter(([, , r]) => r)
+          .map(([title, ws, r]) =>
+            r.loading ? (
+              <div key={ws} className="card p-5">
+                <p className="mb-3 font-bold">{title}</p>
+                <p className="flex items-center gap-2 text-sm text-brand-muted"><Loader2 size={15} className="animate-spin" /> Loading…</p>
+              </div>
+            ) : (
+              <GapList
+                key={ws}
+                title={title}
+                gaps={gapsFromRecords(ws, r.data, month, today)}
+                empty={`Nothing looks missing in ${formatMonth(month)}.`}
+              />
+            ),
+          )}
+      </div>
+      <p className="mt-3 text-xs text-brand-muted">
+        Only finished weeks (Monday to Sunday) with at least 5 days in the month are checked. A gap is a hint, not an error: if nothing happened that week, there is nothing to fix. Feeding gaps count only batches that were in the rearing trays (first feeding to harvest) for at least 3 days of that week.
+      </p>
+    </div>
+  )
+}
+
 // ------------------------------------------------------------------ page
 export default function Quality() {
   const { can } = useAuth()
@@ -443,7 +484,7 @@ export default function Quality() {
   const canEditDisc = can('bsf.edit') || can('ffaa.edit') || can('quality.edit')
 
   const range = monthRange(month)
-  const needData = tab.key === 'kpis' || tab.key === 'completeness'
+  const needData = tab.key === 'kpis' || tab.key === 'completeness' || tab.key === 'gaps'
   const bsf = useRecords('bsf', needData && can('bsf.view') ? range[0] : null, range[1])
   const ffaa = useRecords('ffaa', needData && can('ffaa.view') ? range[0] : null, range[1])
   const qB = can('bsf.view') ? (bsf.loading ? null : dataQuality(bsf.data, typesFor('bsf'))) : []
@@ -471,6 +512,7 @@ export default function Quality() {
         {tab.key === 'sources' && <Sources canEdit={can('quality.edit')} />}
         {tab.key === 'kpis' && <KpiTracker month={month} setMonth={setMonth} completeness={overall} />}
         {tab.key === 'completeness' && <Completeness month={month} setMonth={setMonth} bsf={qB} ffaa={qF} />}
+        {tab.key === 'gaps' && <Gaps month={month} setMonth={setMonth} bsf={can('bsf.view') ? bsf : null} ffaa={can('ffaa.view') ? ffaa : null} />}
       </motion.div>
     </div>
   )
