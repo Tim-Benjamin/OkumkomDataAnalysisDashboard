@@ -44,6 +44,8 @@ supabase/
   migrations/005_row_fingerprints.sql  row fingerprints so re-uploading the same workbook never doubles numbers
   migrations/006_data_quality.sql discrepancy register, data sources, KPI tracker (+ the review's findings)
   migrations/007_analyst_tools.sql  other spellings + merge, edit history, monthly targets, report comments
+  migrations/008_clear_month.sql  clear_month(): preview, then remove one month's records before re-importing it
+  migrations/009_atomic_import.sql run_import(): the whole import in one transaction, all or nothing
   bootstrap_admin.sql             makes the first admin (run once)
   undo_import.sql                 undo_import(): preview, then remove what one file imported (optionally a date range)
 src/
@@ -75,6 +77,14 @@ src/
   components/records/FefoHint.jsx "Give out first" box in the Food going out form
   components/Targets.jsx, lib/targets.js  monthly targets on the Overview
   lib/importers/workbookCheck.js  workbook totals vs their rows; discrepancies logged on import
+  components/ClearMonth.jsx       Import → Clear a month (admins)
+  components/TemplateDownload.jsx Import → Monthly workbook templates (BSF; FFAA inventory and beneficiaries)
+  components/GapList.jsx          gap alerts (import preview, Data quality → Gaps)
+  lib/gaps.js                     gap rules: weeks with no feeding, harvests missing frass …
+  lib/stockCheck.js               FFAA import: rows that give out more than is in stock
+  lib/template/common.js          shared look and safeguards for the templates
+  lib/template/bsfTemplate.js     builds the BSF monthly workbook (ExcelJS, loaded only on download)
+  lib/template/ffaaTemplates.js   builds the FFAA inventory and beneficiary workbooks
   pages/ManagementReport.jsx      one-click monthly management report
   pages/History.jsx               edit history (from the audit_log table)
   pages/admin/Names.jsx, lib/similar.js   duplicate suggestions, merge, other spellings
@@ -95,4 +105,7 @@ npm run preview  # preview the production build
 - [x] **Step 3:** spreadsheet import with row-by-row checks
 - [x] **Step 4:** weekly, monthly and yearly reports from real records, PDF export
 - [x] **Step 5:** data-quality page, discrepancy register, KPI tracker
+- [x] **Step 9:** FFAA food going out (ISSUED tab in the template, imported as stock issues), stock check in the import preview, .gitignore and .env.example
+- [x] **Step 8:** all-or-nothing imports, monthly workbook templates with safeguards (BSF, FFAA inventory, FFAA beneficiaries), gap alerts
+- [x] **Step 7:** clear a month before re-importing, Replace updates saved batches, workbook check explains its differences
 - [x] **Step 6:** merge duplicates and other spellings, edit history, batch pages, donor statements, give-out-first, targets, workbook check on import, monthly management report

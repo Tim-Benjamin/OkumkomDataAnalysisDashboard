@@ -296,6 +296,93 @@ When you get a new zip:
 
 Or, if you use Git: copy the new files over the old folder, then `git diff` shows exactly what changed.
 
+## Step 15. Re-importing a month with its complete data
+
+Run `supabase/migrations/008_clear_month.sql` in the SQL Editor. (Safe to run again.)
+
+**Check:** as an admin, open **Import**. Under the upload box there is a **Clear a month** card.
+
+There are two ways to bring in the full version of a month that was imported before with only part of its data.
+
+**A. Replace while importing (usual way).** Upload the full file. The **Months that were imported before** box lists each record type and month already in the app. Tick **Replace** on each one. The month's imported records are removed and the file's rows go in. For **Incubation batches** the box says **Update saved batches**: saved batches are updated with the file's details (start date, egg weight, hatch rate …) instead of being skipped. Batches are never deleted this way, because other months' feedings and harvests may use them.
+
+**B. Clear the month first, then import.** Use this when Replace doesn't catch everything, for example rows that an earlier import gave a wrong date.
+
+1. **Import → Clear a month:** pick the month, keep the record types you want to clear ticked, and click **Preview**. The table shows exactly what would be removed and what is kept and why. Nothing is removed yet.
+2. Click **Remove**. All or nothing: if anything fails, nothing is removed.
+3. Import the file for that month as usual.
+
+| Rule | Why |
+|---|---|
+| Only imported records are removed, unless you tick **Also remove records typed into the app** | Typed-in records are often the only copy |
+| Records are picked by their own date (harvest date, feeding date …) | So clearing November never touches October's feedings |
+| Batches are picked by start date and kept if records that are not being removed still use them | A batch started in November may be fed in December |
+| Every removed record is in **Edit history** | Restore any of them from there |
+
+**About the Workbook check.** It compares the file's **Monthly Summary** tab with what the importer read from the log tabs of the **same file**. It does not look at records already in the app, so Replace or Clear can't change it. When the two differ, the check now says why, row by row:
+
+- **Not counted:** rows the importer skipped because they have a quantity but no date, batch or name, or because they are below the TOTAL row. Fix those rows in the file and upload again.
+- **Counted, but not imported until fixed:** rows marked *Needs fixing*, for example a future date.
+- **Counted, but dated outside the month:** the summary tab may only cover this month.
+- If none of these explain it, the summary tab's own formula or a hand-typed figure is the likely cause.
+
+## Step 16. Imports that save completely or not at all
+
+Run `supabase/migrations/009_atomic_import.sql` in the SQL Editor. (Safe to run again.) **Do this before the next import:** the Import page needs it.
+
+From now on an import saves in one go: Replace deletions, new names, batches, records and the import log. If any row can't be saved, **nothing** is saved. The database stays exactly as it was, and the import screen lists the rows that failed and why. Then you either:
+
+- fix those rows in the file and upload it again, or
+- click **Import the rest without these rows**.
+
+**Check:** import any file. The done screen looks the same as before, and Import → Recent imports shows it.
+
+## Step 17. Monthly workbook templates (BSF and FFAA)
+
+**Import** (BSF workspace) → **Monthly workbook template** → **Download**. You get `BSF_<Month>_<Year>.xlsx` for the month picked above. It has the same tabs and headers as the farm's workbook, so it imports unchanged, plus these safeguards:
+
+| Safeguard | Stops |
+|---|---|
+| Date columns accept only dates in that month, shown DD/MM/YYYY | Day and month swapped (3 Nov saved as 11 March) and dates from the wrong month |
+| Daily Summary adds up the log tabs by formula, one row per day; Monthly Summary adds up the Daily Summary; both locked | Summaries typed by hand that drift from the logs (the November frass and feed differences) |
+| Dropdowns for batch IDs (saved batches + this file's Incubation tab), feed types, suppliers, waste types, areas, quality; Y/N for Accepted | Misspelled names that become duplicates |
+| Quantities must be numbers ≥ 0; percentages 0–100 | "180kg", "64%" and negative numbers |
+
+**FFAA** (Import, in the FFAA workspace → **Monthly workbook templates**) has two buttons, both for the month picked above:
+
+- **Food received and given out (inventory):** `FFAA_Inventory_<Month>_<Year>.xlsx`. It has `NOV DONATED` and `NOV PURCHASED` tabs (food in), a `NOV ISSUED` tab (food out) and a locked `NOV DASHBOARD` (totals, kg per category, received minus given out). The prefix follows the month. Total Weight = Quantity × Weight per Unit, and on purchases Total Price = Quantity × Unit Price, both by formula. Sector and Category must come from the app's lists. Donors, suppliers, products and units have dropdowns, and new names can still be typed. Expiry before the date received gets a warning. The TOTAL rows are formulas, so the Workbook check matches.
+- **Beneficiary weekly record:** `FFAA_Beneficiaries_<Month>_<Year>.xlsx`. One month tab has a row per active programme and a block per week (TOTAL | Agency | Agency # | School | Direct), plus a Month total block. Weeks run Monday to Sunday. Days before the first Monday join week 1 (unless there are 4 or more of them), and a short last week joins the week before, so every count lands on the right week. TOTAL columns, the Month total and the TOTAL row are formulas and locked. Counts must be whole numbers.
+
+**The ISSUED tab (food going out):** one row per product given out, spoiled or transferred: Date Issued, Product, Quantity, Unit, Weight per Unit (kg), Total Weight (kg) (a formula), Reason (Distributed / Spoiled / expired / Transferred / Other), Programme, Given To (Agency / School) and Recipient Type (Agency or School). It is imported with the rest of the inventory workbook as **Food going out** records. A new recipient is added as an agency or a school, following Recipient Type. Older files without an ISSUED tab import as before.
+
+**Stock check (import preview):** for each product, it adds up stock before the month (records in the app) plus this file's rows in date order, with deliveries counted before food going out on the same day. Any row that gives out more than is in stock on that day is listed with its tab and row. Food received before records started in the app isn't known, so the first months may show shortfalls that aren't real. Typing an opening stock on the Data entry page (as a receipt dated before the month) fixes that.
+
+Give the stock officers the new templates at the start of each month. A **Read me** tab inside explains how to fill it in. If Excel refuses a correct date, the computer reads dates as month/day: type the date as `2026-11-03` (year-month-day) instead.
+
+## Step 18. Gap alerts
+
+These need no setup. Gap alerts show where something is probably missing:
+
+- **Import preview → Possible gaps:** checks the file before you import it.
+- **Data quality → Gaps:** checks the records already saved, for any month.
+
+| Alert | Meaning |
+|---|---|
+| No feeding logged *week* | A full week with no Larvae Rearing row while batches were in the rearing trays (first feeding to harvest, at least 3 days that week). This is how November's missing 180 kg would have shown up. |
+| Harvest has larvae but no frass (or the reverse) | Every harvest gives both. |
+| No waste received / no environment readings *week* | Worth a look. Only shown when the month has some of these at all. |
+| FFAA: food given out but no people-served count (or the reverse) | A missing week in one of the two files. |
+
+Only finished Monday-to-Sunday weeks with at least 5 days in the month are checked. A gap is a hint, not an error: the rows still import.
+
+## Step 19. Keep the code private
+
+1. On GitHub, open the repository → **Settings** → **General** → scroll to **Danger Zone** → **Change repository visibility** → **Make private**.
+2. The project now includes a `.gitignore`, which keeps `.env`, `node_modules`, `dist` and spreadsheets (`.xlsx`, `.csv`) out of GitHub. It also includes a `.env.example` to copy into `.env` (step 4).
+3. If a spreadsheet with real figures was ever pushed, making the repository private hides it. To remove it from the history as well, ask a developer.
+
+**Check:** open the repository's address in a private/incognito browser window. GitHub should show "404 – page not found".
+
 ---
 
 ## Troubleshooting
@@ -319,6 +406,14 @@ Or, if you use Git: copy the new files over the old folder, then `git diff` show
 | Import says "Could not open the file" | The file isn't a real .xlsx (e.g. a renamed .csv or .xls). Download it again as Microsoft Excel (.xlsx). |
 | "relation import_runs does not exist" | Step 10 wasn't run. Run `003_imports.sql`. |
 | Import shows dates like **11 Feb** for a November file | The spreadsheet saved "2/11/26" as month/day. Since 2 December 2026 the importer swaps these back automatically and adds a note ("day and month swapped"). If you imported with an older version, take that import back (next row), then import the file again. |
+| Re-imported a month but the old, partial records are still there | Tick **Replace** for each month in the preview, or use **Import → Clear a month** first (step 15). Only admins see either. |
+| "Clear a month" says the database needs updating | Run `008_clear_month.sql` (step 15). |
+| Rows land in odd months (Feb, Mar, Sep …) after an import | The wrong month was picked. Day/month-swapped dates are only put right for the month you pick. The import screen now starts on last month and warns when most rows are from another month. To clean up, take back that file with `undo_import` (next rows), then import again with the right month. |
+| Import says the database needs updating (`run_import`) | Run `009_atomic_import.sql` (step 16). |
+| "Nothing was saved: N rows could not be saved" | Expected when a row breaks a database rule: nothing is half-saved. Fix the listed rows, or click **Import the rest without these rows**. |
+| Stock check lists a shortfall that isn't real | The product's earlier deliveries aren't in the app (records started later), or the product is spelled differently on the ISSUED tab. Pick the product from the dropdown; type an opening stock on Data entry if needed. |
+| Template refuses a correct date | The computer reads dates month-first. Type it as `2026-11-03` (step 17). |
+| Workbook check shows a difference after Replace | Expected: it compares the file with itself, not with the app. Read the reasons under the difference (step 15). |
 | You need to take back a whole import | Run `supabase/undo_import.sql` once in the SQL Editor, then `select * from public.undo_import('FILE NAME.xlsx');` to preview and `select * from public.undo_import('FILE NAME.xlsx', p_dry_run => false);` to remove. Use the file name from **Import → Recent imports**. Add `p_from` / `p_to` dates to remove only part of a file. Typed-in records are never touched. |
 
 ---
